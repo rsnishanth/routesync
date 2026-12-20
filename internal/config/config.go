@@ -1,0 +1,237 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultHTTPPort               = 8080
+	defaultMetricsPort            = 9090
+	defaultShutdownTimeout        = 15 * time.Second
+	defaultLogLevel               = slog.LevelInfo
+	defaultStaleDriverTTL         = 30 * time.Second
+	defaultReconcileInterval      = 10 * time.Second
+	defaultLocationRateLimitRPS   = 2
+	defaultLocationRateLimitBurst = 5
+	defaultDBQueryTimeout         = 500 * time.Millisecond
+	minAuthHMACSecretBytes        = 32
+)
+
+// Config holds validated runtime configuration loaded from environment variables.
+type Config struct {
+	HTTPPort               int
+	MetricsPort            int
+	PostgresDSN            string
+	RedisAddr              string
+	ShutdownTimeout        time.Duration
+	LogLevel               slog.Level
+	AuthHMACSecret         string
+	StaleDriverTTL         time.Duration
+	ReconcileInterval      time.Duration
+	LocationRateLimitRPS   int
+	LocationRateLimitBurst int
+	DBQueryTimeout         time.Duration
+}
+
+// HTTPAddr returns the main API listen address formatted for http.Server.
+func (c Config) HTTPAddr() string {
+	return fmt.Sprintf(":%d", c.HTTPPort)
+}
+
+// MetricsAddr returns the metrics listen address formatted for http.Server.
+func (c Config) MetricsAddr() string {
+	return fmt.Sprintf(":%d", c.MetricsPort)
+}
+
+// Load reads and validates configuration from the process environment.
+func Load() (Config, error) {
+	return LoadFrom(os.LookupEnv)
+}
+
+// LoadFrom reads and validates configuration using the provided lookup function.
+func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
+	var errs []error
+
+	httpPort, err := parsePort(lookup, "HTTP_PORT", defaultHTTPPort)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	metricsPort, err := parsePort(lookup, "METRICS_PORT", defaultMetricsPort)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	postgresDSN, err := parsePostgresDSN(lookup, "POSTGRES_DSN")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	redisAddr, err := parseRedisAddr(lookup, "REDIS_ADDR")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	shutdownTimeout, err := parseDuration(lookup, "SHUTDOWN_TIMEOUT", defaultShutdownTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	logLevel, err := parseLogLevel(lookup, "LOG_LEVEL", defaultLogLevel)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	authSecret, err := parseHMACSecret(lookup, "AUTH_HMAC_SECRET", minAuthHMACSecretBytes)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	staleDriverTTL, err := parseDuration(lookup, "STALE_DRIVER_TTL", defaultStaleDriverTTL)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	reconcileInterval, err := parseDuration(lookup, "RECONCILE_INTERVAL", defaultReconcileInterval)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	rateLimitRPS, err := parsePositiveInt(lookup, "LOCATION_RATE_LIMIT_RPS", defaultLocationRateLimitRPS)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	rateLimitBurst, err := parsePositiveInt(lookup, "LOCATION_RATE_LIMIT_BURST", defaultLocationRateLimitBurst)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	dbQueryTimeout, err := parseDuration(lookup, "DB_QUERY_TIMEOUT", defaultDBQueryTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if len(errs) > 0 {
+		return Config{}, errors.Join(errs...)
+	}
+
+	return Config{
+		HTTPPort:               httpPort,
+		MetricsPort:            metricsPort,
+		PostgresDSN:            postgresDSN,
+		RedisAddr:              redisAddr,
+		ShutdownTimeout:        shutdownTimeout,
+		LogLevel:               logLevel,
+		AuthHMACSecret:         authSecret,
+		StaleDriverTTL:         staleDriverTTL,
+		ReconcileInterval:      reconcileInterval,
+		LocationRateLimitRPS:   rateLimitRPS,
+		LocationRateLimitBurst: rateLimitBurst,
+		DBQueryTimeout:         dbQueryTimeout,
+	}, nil
+}
+
+func parsePort(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%s must be an integer between 1 and 65535, got %q", key, raw)
+	}
+	return port, nil
+}
+
+func parsePositiveInt(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	val, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || val < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return val, nil
+}
+
+func parsePostgresDSN(lookup func(string) (string, bool), key string) (string, error) {
+	raw, ok := lookup(key)
+	val := strings.TrimSpace(raw)
+	if !ok || val == "" {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	u, err := url.Parse(val)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		return "", fmt.Errorf("%s must be a valid postgres:// or postgresql:// URL", key)
+	}
+	return val, nil
+}
+
+func parseRedisAddr(lookup func(string) (string, bool), key string) (string, error) {
+	raw, ok := lookup(key)
+	val := strings.TrimSpace(raw)
+	if !ok || val == "" {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	host, portStr, err := net.SplitHostPort(val)
+	if err != nil || host == "" {
+		return "", fmt.Errorf("%s must be in host:port format, got %q", key, raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("%s port must be an integer between 1 and 65535, got %q", key, raw)
+	}
+	return val, nil
+}
+
+func parseDuration(lookup func(string) (string, bool), key string, fallback time.Duration) (time.Duration, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration (e.g. 15s), got %q", key, raw)
+	}
+	return d, nil
+}
+
+func parseLogLevel(lookup func(string) (string, bool), key string, fallback slog.Level) (slog.Level, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("%s must be one of debug, info, warn, error, got %q", key, raw)
+	}
+}
+
+func parseHMACSecret(lookup func(string) (string, bool), key string, minBytes int) (string, error) {
+	raw, ok := lookup(key)
+	if !ok || raw == "" {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	if len(raw) < minBytes {
+		return "", fmt.Errorf("%s must be at least %d bytes", key, minBytes)
+	}
+	return raw, nil
+}

@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/config"
+	"github.com/rsnishanth/routesync/internal/driver"
+	"github.com/rsnishanth/routesync/internal/httpapi"
+	"github.com/rsnishanth/routesync/internal/observability"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
+	redisplatform "github.com/rsnishanth/routesync/internal/platform/redis"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "routesync: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := observability.NewLogger(os.Stdout, cfg.LogLevel)
+
+	signer, err := auth.NewHMACSigner([]byte(cfg.AuthHMACSecret), auth.DefaultTokenTTL)
+	if err != nil {
+		return fmt.Errorf("init auth signer: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pgPool, err := postgres.New(ctx, postgres.Config{
+		DSN:            cfg.PostgresDSN,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("connect postgres: %w", err)
+	}
+	defer func() {
+		pgPool.Close()
+		logger.Info("postgres pool closed")
+	}()
+
+	redisClient, err := redisplatform.New(ctx, redisplatform.Config{
+		Addr: cfg.RedisAddr,
+	})
+	if err != nil {
+		return fmt.Errorf("connect redis: %w", err)
+	}
+	defer func() {
+		if closeErr := redisClient.Close(); closeErr != nil {
+			logger.Error("close redis client failed", "error", closeErr)
+			return
+		}
+		logger.Info("redis client closed")
+	}()
+
+	redisPinger := httpapi.PingerFunc(func(pctx context.Context) error {
+		return redisClient.Ping(pctx).Err()
+	})
+	driverStore := driver.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+
+	router := httpapi.NewRouter(httpapi.RouterDeps{
+		Logger:   logger,
+		Postgres: pgPool,
+		Redis:    redisPinger,
+		Verifier: signer,
+		Drivers:  driverStore,
+	})
+
+	apiSrv := &http.Server{
+		Addr:              cfg.HTTPAddr(),
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	metricsMux := http.NewServeMux()
+	metricsMux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("# RouteSync metrics scaffold\n"))
+	})
+	metricsSrv := &http.Server{
+		Addr:              cfg.MetricsAddr(),
+		Handler:           metricsMux,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		logger.Info("http server starting", "addr", apiSrv.Addr)
+		if serveErr := apiSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("api server: %w", serveErr)
+		}
+	}()
+	go func() {
+		logger.Info("metrics server starting", "addr", metricsSrv.Addr)
+		if serveErr := metricsSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("metrics server: %w", serveErr)
+		}
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		return serveErr
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	var shutdownErr error
+	if err := apiSrv.Shutdown(shutdownCtx); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("api server shutdown: %w", err))
+	}
+	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("metrics server shutdown: %w", err))
+	}
+	if shutdownErr != nil {
+		return shutdownErr
+	}
+
+	logger.Info("servers stopped gracefully")
+	return nil
+}

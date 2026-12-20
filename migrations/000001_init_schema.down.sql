@@ -1,0 +1,6 @@
+DROP TABLE IF EXISTS trip_events;
+DROP TABLE IF EXISTS idempotency_keys;
+ALTER TABLE IF EXISTS drivers DROP CONSTRAINT IF EXISTS fk_drivers_active_trip;
+DROP TABLE IF EXISTS trips;
+DROP TABLE IF EXISTS drivers;
+DROP TABLE IF EXISTS riders;

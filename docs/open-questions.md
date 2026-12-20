@@ -1,0 +1,96 @@
+# RouteSync — Open Questions & Risks (Resolved)
+
+> **Status:** All v1 questions are **RESOLVED**. The decisions below are reflected in [architecture.md](file:///c:/dev/golang/RouteSync/docs/architecture.md) and [decisions.md](file:///c:/dev/golang/RouteSync/docs/decisions.md).
+
+---
+
+## 1. Product & Domain Decisions
+
+### OQ-1: Explicit Driver Acceptance vs. Immediate Auto-Assignment — **RESOLVED**
+- **Question:** Does "finds the nearest available drivers and assigns one" mean the driver must explicitly accept (`MATCHED -> ACCEPTED` with a 30 s timeout and re-match), or should the assignment be final/auto-accepted?
+- **Decision:** **Explicit driver acceptance with a 30-second timeout.** A driver decline or timeout moves the trip back to `REQUESTED` and re-matches to the next candidate (appending the prior driver to `excluded_driver_ids`). If no eligible candidate remains, the trip transitions to `NO_DRIVER_FOUND`. See `ADR-011`.
+
+### OQ-2: One Active Trip per Rider? — **RESOLVED**
+- **Question:** Can a rider request multiple concurrent trips (e.g., booking for a friend/family member), or should a rider be limited to one active trip?
+- **Decision:** **One active trip per rider**, enforced at the database layer by the partial unique index `uq_trips_active_rider` on `trips (rider_id) WHERE status IN ('REQUESTED', 'MATCHED', 'ACCEPTED', 'IN_PROGRESS')`. See `ADR-010`.
+
+### OQ-3: Re-matching Behavior When `NO_DRIVER_FOUND` — **RESOLVED**
+- **Question:** Should `POST /v1/trips` fail immediately with `NO_DRIVER_FOUND` when no drivers exist within max radius, or hold the trip in `REQUESTED` and poll/queue for arriving drivers?
+- **Decision:** **Fail fast with `409 Conflict` (`NO_DRIVER_FOUND`)** after **one radius expansion** (`5 km`, then `10 km`). The rider can retry with a new `Idempotency-Key`. The `NO_DRIVER_FOUND` trip outcome is persisted (and stored with the `Idempotency-Key` response so retries of the same key return the exact same `409`). See `ADR-010` and `ADR-011`.
+
+### OQ-4: Search Radius Tiers, Max Retries & Stale Driver TTL — **RESOLVED**
+- **Question:** Are the placeholder tuning values appropriate for the simulated city and driver ping interval?
+- **Decision:** Search radii are **5 km**, then **10 km** (one expansion, `COUNT 25` candidates per tier). Client location batches arrive every **1–3 s**. Stale-driver heartbeat TTL defaults to **15 s** (5× the max 3 s batch interval), and driver offer timeout is **30 s**. A background reconciliation job marks `AVAILABLE` drivers without a recent heartbeat as `OFFLINE` in PostgreSQL.
+
+### OQ-5: Auto-Online on First Location Ping vs. Explicit Status Toggle — **RESOLVED**
+- **Question:** When a driver goes `OFFLINE` (explicitly or via stale timeout) and later resumes sending GPS pings, should they automatically become `AVAILABLE`, or must they call a status toggle endpoint?
+- **Decision:** **Explicit `AVAILABLE` / `OFFLINE` toggle** (`PATCH /v1/drivers/me/status`). Location pings **never** change a driver's status. Pings from `ON_TRIP` drivers update position only and never re-enter `drivers:geo`.
+
+---
+
+## 2. Performance & Target Clarifications
+
+### OQ-6: Exact Envelope for "Match Latency p95 < 100 ms" — **RESOLVED**
+- **Question:** How should we reconcile `p95 < 100 ms` with a simultaneous 5,000-request burst on a single Docker Compose machine?
+- **Decision:** Split into two separate verification profiles:
+  1. **Steady-state latency SLA:** **p95 < 100 ms** at ~**150 match req/s**, **1,000 location updates/s**, and **500 concurrent WebSocket connections**.
+  2. **Correctness stress test:** **5,000 concurrent match requests** with **zero double-bookings**. Latency is **measured and reported**, not gated, in this test.
+
+### OQ-7: Location Ingestion Transport vs. 500 WebSocket Limit — **RESOLVED**
+- **Question:** Should drivers send continuous location updates over HTTP or strictly over WebSockets?
+- **Decision:** **HTTP `PUT /v1/drivers/location`, batched by the client every 1 to 3 s, is primary.** WebSocket uplink (`location.update`) is optional and **not required** to meet the stated targets. See `ADR-004`.
+
+### OQ-8: Straight-Line (Haversine) Distance vs. Road-Network ETA — **RESOLVED**
+- **Question:** Is straight-line distance from Redis `GEOSEARCH` sufficient, or is road-network routing / ETA required?
+- **Decision:** **Straight-line (haversine) distance via Redis `GEOSEARCH`.** Road-network ETA routing is explicitly deferred past v1.
+
+---
+
+## 3. Operational, Security & Data Retention Decisions
+
+### OQ-9: Authentication & Authorization Scope for v1 — **RESOLVED**
+- **Question:** What auth mechanism is expected for REST and WebSocket endpoints in v1?
+- **Decision:** **Short-lived HMAC-signed token per role (15 min expiry)** for REST endpoints. WebSocket connections **do not accept a raw user ID or long-lived token**: clients call a REST endpoint (`POST /v1/ws/ticket`) to obtain a **single-use short-lived ticket** and present it during the WS handshake. Implemented behind a `TokenVerifier` interface so JWT can replace HMAC tokens later with zero handler changes. See `ADR-007` and `ADR-017`.
+
+### OQ-10: Driver Location History & Privacy / Retention — **RESOLVED**
+- **Question:** Do we need persisted historical GPS breadcrumbs?
+- **Decision:** **GPS history is not persisted in v1.** Only each driver's **last known position** is kept, **in Redis** (no `last_known_lat` / `last_known_lon` columns written to PostgreSQL). See `ADR-003`.
+
+### OQ-11: Local Docker Compose Hardware Budget — **RESOLVED**
+- **Question:** How should CPU/RAM limits be set on the local Docker Compose stack?
+- **Decision:** **Explicit CPU and memory limits** are configured on every Docker Compose container (Go service, PostgreSQL, Redis) and recorded alongside every benchmark run.
+
+### OQ-12: Cancellation Policy & Mid-Trip Cancels — **RESOLVED**
+- **Question:** Can riders or drivers cancel during `IN_PROGRESS`, or only earlier?
+- **Decision:** **Rider can cancel only while `REQUESTED` or `MATCHED`.** Once a trip enters **`IN_PROGRESS`, only `COMPLETED` is allowed** (no cancellations). The `ARRIVED` intermediate state is omitted from v1 to keep the lifecycle minimal. See `ADR-011`.
+
+### OQ-13: Hot-Spot Contention & Load Shedding Threshold — **RESOLVED**
+- **Question:** Under extreme saturation (e.g., DB pool exhausted or excessive request queue depth), how should the service respond?
+- **Decision:** **Explicit load shedding returns `503 Service Unavailable`** (with `Retry-After`) when the PostgreSQL pool is saturated or the request queue depth passes a configured threshold. **Accepted assignments are never silently dropped.** See `ADR-012` and `ADR-015`.
+
+
+---
+
+## Addendum: Phase 2 defaults
+
+All items below are **RESOLVED** for Phase 2 and beyond (superseding earlier placeholder values where noted).
+
+### P2-1: `AUTH_HMAC_SECRET` & Token Format — **RESOLVED**
+- **Decision:** `AUTH_HMAC_SECRET` is **required**, minimum **32 bytes**, loaded from the environment; startup fails if missing or shorter than 32 bytes. Tokens are **HMAC-SHA256**, valid for **15 minutes**, containing `role` (`rider` | `driver` | `admin`) and `sub` (subject ID) claims. Phase 2 implements token signing and verification only (`internal/auth`), with no token-issuing endpoint yet.
+- **Rationale:** Failing fast on weak/missing secrets prevents running with predictable or empty signing keys. 15-minute expiry limits blast radius of leaked tokens while avoiding an external IdP in v1.
+
+### P2-2: `STALE_DRIVER_TTL` & Reconciliation Interval — **RESOLVED**
+- **Decision:** `STALE_DRIVER_TTL` defaults to **`30s`** and `RECONCILE_INTERVAL` defaults to **`10s`** (superseding earlier `15s` / `5s` placeholders).
+- **Rationale:** With 1–3 s client location batches, a 30 s TTL tolerates transient mobile packet loss and brief tunnel/elevator drops without falsely marking active drivers `OFFLINE`, while a 10 s reconciliation tick keeps PostgreSQL and Redis aligned with low query overhead.
+
+### P2-3: Driver Location Rate Limit — **RESOLVED**
+- **Decision:** Per-driver limit defaults to **2 requests/sec** with **burst 5** (`LOCATION_RATE_LIMIT_RPS=2`, `LOCATION_RATE_LIMIT_BURST=5`, superseding earlier burst `4`). Exceeding the limit returns **`429 Too Many Requests`** using the standard error body.
+- **Rationale:** Accommodates 1–3 s client batching plus brief mobile catch-up bursts after reconnects without letting a malfunctioning client saturate Redis or the ingest queue.
+
+### P2-4: Standard Error Body & Request ID Middleware — **RESOLVED**
+- **Decision:** All API errors use the JSON envelope `{"error":{"code":"<CODE>","message":"<text>","request_id":"<id>"}}`. Global middleware propagates an incoming `X-Request-ID` header or generates a UUIDv4, echoes `X-Request-ID` on every response, and injects it into error bodies and structured logs.
+- **Rationale:** Gives clients and operators a single predictable error contract and end-to-end correlation between HTTP responses and `log/slog` entries without adding distributed tracing infrastructure.
+
+### P2-5: Separate Metrics Listener (`METRICS_PORT`) — **RESOLVED**
+- **Decision:** Serve `/metrics` on a separate HTTP listener configured by `METRICS_PORT` (default **`9090`**). Phase 2 adds only the config key and listener scaffold; actual Prometheus metrics are registered in a later phase.
+- **Rationale:** Keeps observability traffic isolated from the public API port (`HTTP_PORT`), making it trivial to restrict scraper access via network policy and preventing metric scrapes from competing with API routing.

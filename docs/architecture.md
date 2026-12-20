@@ -1,0 +1,1079 @@
+# RouteSync — System Architecture
+
+> **Status:** Final v1.0 Design (Architecture Documentation Only — No Application Code)  
+> **Stack:** Go + Gin · Redis 7+ · PostgreSQL 16+ · Docker Compose  
+> **Scope:** Single-instance v1 with explicit horizontal scaling path to multi-instance v2  
+> **Companion docs:** [decisions.md](file:///c:/dev/golang/RouteSync/docs/decisions.md) · [open-questions.md](file:///c:/dev/golang/RouteSync/docs/open-questions.md)
+
+## Table of Contents
+
+1. [Requirements Analysis](#1-requirements-analysis)
+2. [Proposed Architecture](#2-proposed-architecture)
+3. [Data Model](#3-data-model)
+4. [Matching Algorithm & Offer State Machine](#4-matching-algorithm--offer-state-machine)
+5. [Driver Location Ingestion & Stale-Driver Eviction](#5-driver-location-ingestion--stale-driver-eviction)
+6. [Trip Lifecycle & State Machine](#6-trip-lifecycle--state-machine)
+7. [WebSocket Layer](#7-websocket-layer)
+8. [Failure Modes & User Experience](#8-failure-modes--user-experience)
+9. [Verification Plan](#9-verification-plan)
+10. [Phased Build Plan](#10-phased-build-plan)
+11. [Idempotency (`Idempotency-Key`)](#11-idempotency-idempotency-key)
+12. [Timeouts & Context Propagation](#12-timeouts--context-propagation)
+13. [Stale-Driver Reconciliation](#13-stale-driver-reconciliation)
+14. [Redis Epoch & Geo Index Rebuild](#14-redis-epoch--geo-index-rebuild)
+15. [Per-Driver Location Rate Limiting](#15-per-driver-location-rate-limiting)
+16. [Graceful Shutdown](#16-graceful-shutdown)
+17. [Structured Logging & Prometheus Metrics](#17-structured-logging--prometheus-metrics)
+
+---
+
+## 1. Requirements Analysis
+
+### 1.1 Functional & Non-Functional Requirements
+
+| Category | Requirement |
+| :--- | :--- |
+| Functional | Rider requests a ride from a pickup coordinate `(lat, lon)`. |
+| Functional | System finds the nearest available drivers (straight-line / haversine via Redis `GEOSEARCH`, `5 km` then `10 km`) and sends an offer requiring explicit driver acceptance (30 s timeout). |
+| Functional | A driver can be on **at most one active trip** at any moment. |
+| Functional | A rider can be on **at most one active trip** at any moment. |
+| Functional | Drivers toggle `AVAILABLE`/`OFFLINE` explicitly and send continuous batched location updates (`PUT /v1/drivers/location`, every 1–3 s). |
+| Functional | Riders and drivers receive live trip status updates over WebSocket authenticated via single-use ticket. |
+| Non-Functional | Sustain **1,000 driver location updates/sec**. |
+| Non-Functional | Steady-state match latency **p95 < 100 ms** at **~150 match req/s**, **1,000 location updates/s**, and **500 concurrent WebSockets**. |
+| Non-Functional | **500 concurrent WebSocket connections**. |
+| Non-Functional | **Zero double-bookings** under **5,000 simulated concurrent match requests** (latency reported, not gated). |
+| Constraint | Go backend using the **Gin** framework; local infra via **Docker Compose** with explicit CPU & memory limits on every container. |
+| Constraint | Single service instance in v1; clear, non-breaking path to horizontal scaling. |
+
+### 1.2 Hardest Correctness & Performance Problems
+
+1. **Driver double-booking under high contention (Correctness — Design-Defining)**  
+   Multiple riders concurrently requesting rides in the same area will see the *exact same* nearest driver IDs from the spatial index. Without an atomic claim mechanism backed by the source of truth, two requests can read "driver D1 is available" and both assign D1. Retries, process crashes between committing to the DB and updating the cache, and future multi-instance deployments compound this race.
+2. **Split-brain between hot spatial state and authoritative trip state (Correctness — Design-Defining)**  
+   Driver coordinates live in Redis for speed; trip assignments live in PostgreSQL for durability. Those two systems cannot participate in a single distributed transaction (2PC is slow and fragile). A driver assigned in Postgres can temporarily still appear in Redis's `drivers:geo` index, or a driver sending GPS updates mid-trip can accidentally re-insert themselves into the available pool.
+3. **High-churn location writes vs. transactional matching (Performance — Design-Defining)**  
+   Writing 1,000 GPS pings/sec synchronously to PostgreSQL creates heavy WAL churn, dead tuples, autovacuum pressure, and connection contention on the exact database executing latency-sensitive match transactions. Hot location writes must be isolated from PostgreSQL.
+4. **Tail-latency collapse under match contention (Performance — Design-Defining)**  
+   If 5,000 concurrent match requests wait on pessimistic row locks (`SELECT ... FOR UPDATE` without `SKIP LOCKED`) for the same few nearby drivers, requests serialize head-of-line, exhaust the database connection pool, and push p95 latency from milliseconds to seconds.
+5. **Stale & out-of-order driver locations (Correctness)**  
+   Mobile networks drop and reorder packets; drivers abruptly lose signal or kill their app. Assigning a driver whose last ping arrived minutes ago produces phantom matches. Client clocks cannot be trusted for freshness checks.
+6. **Reliable real-time delivery & reconnect consistency (Correctness)**  
+   A process crash between committing a trip state change and writing to a WebSocket silently orphans the UI. Slow clients can stall shared broadcast loops if writes are synchronous or buffers are unbounded.
+7. **Idempotency on client retries (Correctness)**  
+   If a rider's `POST /v1/trips` times out after the server already matched a driver (or returned `409 NO_DRIVER_FOUND`), a blind retry with the same `Idempotency-Key` must return the exact same stored response without creating a second trip.
+
+### 1.3 Which Problems Decide the Design
+
+The first four problems — **(1) atomic double-booking prevention**, **(2) Redis/Postgres consistency**, **(3) isolating 1,000/s location writes from Postgres**, and **(4) non-blocking contention handling** — dictate the entire architecture:
+
+- **PostgreSQL is the sole authority** for driver availability and trip assignment, enforced by a **partial unique index** (correctness cannot be bypassed by crashes, races, or extra service instances).
+- **Redis is strictly an advisory spatial index and hot telemetry cache** ("Redis suggests, PostgreSQL decides"), guarded by a `routesync:epoch` sentinel key.
+- **Single-round-trip `FOR UPDATE SKIP LOCKED` claiming** eliminates head-of-line lock blocking and deadlocks during contention.
+- **Driver locations live in Redis only** (no GPS history persisted in v1) and update through a Lua script that never changes driver status or leaks `ON_TRIP` drivers into `drivers:geo`.
+- **Transactional outbox (`trip_events.dispatched_at`)** guarantees trip state updates survive crashes between DB commit and WebSocket delivery without adding Kafka or RabbitMQ.
+
+### 1.4 Resolved Target Envelope
+
+Both historical tensions from initial requirements analysis are resolved:
+
+| Area | Final v1 Target |
+| :--- | :--- |
+| **Latency vs. 5,000-request burst** | **Two separate tests:** (1) Steady-state SLA of **p95 < 100 ms** at **~150 match req/s**, **1,000 location updates/s**, and **500 WebSockets**; (2) Correctness stress test of **5,000 concurrent match requests** with **zero double-bookings** (latency is reported, not gated). Under DB pool saturation or queue overflow, load shedding returns `503 Service Unavailable`; accepted assignments are never silently dropped. |
+| **1,000 loc/s vs. 500 WebSockets** | **HTTP `PUT /v1/drivers/location`, batched by the client every 1–3 s**, is the primary ingestion path and scales independently of the 500 WebSocket limit. WebSocket `location.update` uplink is optional and not required for targets. |
+
+> **Note on performance claims:** This document defines *target budgets* and *how they will be measured* (Section 9). No target number is claimed as achieved until benchmarked under the pinned Docker Compose test harness.
+
+---
+
+## 2. Proposed Architecture
+
+The design keeps the v1 footprint intentionally minimal: **one Go/Gin service binary**, **PostgreSQL**, and **Redis** running via Docker Compose with explicit CPU and memory limits on every container. No message broker (Kafka/RabbitMQ), no distributed lock manager (etcd/ZooKeeper), and no separate spatial database (PostGIS) are needed for v1.
+
+### 2.1 High-Level Component Diagram
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients"]
+        Rider["Rider App (HTTP + WS)"]
+        Driver["Driver App (HTTP + WS)"]
+    end
+
+    subgraph GoService["RouteSync Service (Go + Gin, v1 Single Instance)"]
+        Auth["Auth Middleware (HMAC 15m Token + WS Ticket)"]
+        RateLimit["Per-Driver Rate Limiter"]
+        API["REST API Layer (Gin + Load Shedding)"]
+        WSGateway["WebSocket Gateway & Hub"]
+        Ingestor["Location Ingestor (Bounded Queue + Batcher)"]
+        Matcher["Matching Engine (5 km -> 10 km)"]
+        TripSvc["Trip & Offer Lifecycle Service"]
+        Outbox["Outbox Dispatcher (Poller)"]
+        Reapers["Background Workers (Stale Reconciler, Offer Timeout 30 s, Epoch Rebuild)"]
+        Obs["Structured Logs + /metrics + /healthz + /readyz"]
+    end
+
+    subgraph Storage["Data Tier (Docker Compose, CPU/RAM Limits)"]
+        Redis[("Redis 7+ (GEO, Heartbeats, Hot Pos, WS Tickets, Epoch)")]
+        PG[("PostgreSQL 16+ (Source of Truth + Idempotency + Outbox)")]
+    end
+
+    Rider -->|"POST /v1/trips, POST /v1/ws/ticket, cancel"| Auth
+    Driver -->|"PUT /v1/drivers/location (batched), accept/decline/start/complete"| Auth
+    Auth --> RateLimit
+    Auth --> API
+    RateLimit --> Ingestor
+    Rider <-->|"GET /v1/ws?ticket=... (status + throttled driver loc)"| WSGateway
+    Driver <-->|"GET /v1/ws?ticket=... (offers, status, optional loc)"| WSGateway
+
+    API --> Matcher
+    API --> TripSvc
+    WSGateway -->|"optional location.update"| Ingestor
+
+    Ingestor -->|"Pipelined Lua (epoch check + HSET/ZADD/GEOADD)"| Redis
+    Ingestor -->|"If ON_TRIP, throttled 1 Hz push"| WSGateway
+
+    Matcher -->|"1. GEOSEARCH + heartbeat filter (Lua)"| Redis
+    Matcher -->|"2. Atomic SKIP LOCKED claim tx + idempotency"| PG
+    Matcher -->|"3. Best-effort ZREM + HSET ON_TRIP"| Redis
+
+    TripSvc -->|"Atomic state transition + trip_events"| PG
+    TripSvc -->|"Best-effort status sync (on release/offline)"| Redis
+
+    Outbox -->|"Poll undispatched trip_events (50 ms)"| PG
+    Outbox -->|"Publish event by rider_id / driver_id"| WSGateway
+
+    Reapers -->|"Stale sweep (5 s) + epoch check/rebuild"| Redis
+    Reapers -->|"Offer timeout (30 s) + mark stale AVAILABLE drivers OFFLINE"| PG
+
+    Obs --> Redis
+    Obs --> PG
+```
+
+### 2.2 Component Responsibilities & Communication
+
+| Component | Responsibility | Talks To |
+| :--- | :--- | :--- |
+| **Auth Middleware** | Verifies short-lived HMAC-signed bearer tokens (15 min expiry, role-scoped) via `TokenVerifier` interface (swappable for JWT). Issues and atomically consumes single-use WS tickets (`POST /v1/ws/ticket` → `GETDEL`). | Redis (tickets) |
+| **Per-Driver Rate Limiter** | Enforces per-`driver_id` token bucket on `PUT /v1/drivers/location` so runaway clients cannot flood Redis or the ingest queue. | Ingestor |
+| **REST API Layer (Gin)** | Validation, `Idempotency-Key` handling, request-scoped context deadlines, load shedding (`503` on pool saturation or queue depth threshold), HTTP status mapping. All **state mutations** go through REST. | Matcher, TripSvc, Auth |
+| **WebSocket Gateway & Hub** | Single-use ticket handshake, RFC 6455 Ping/Pong heartbeats, per-client bounded send queues with priority dropping, O(1) routing by `(role, user_id)`, graceful close frames on shutdown. | Outbox, Ingestor, Clients |
+| **Location Ingestor** | Validates batched coordinates/timestamps, coalesces duplicates per driver in a bounded channel, flushes pipelined Lua scripts with `routesync:epoch` verification, forwards `ON_TRIP` locations to the rider's WS (throttled ≤ 1 Hz). | Redis, WS Hub, Reapers (epoch rebuild trigger) |
+| **Matching Engine** | Queries Redis for nearest fresh `AVAILABLE` candidates (`5 km`, then `10 km`), executes the single atomic Postgres claim tx + `idempotency_keys` insert, updates Redis `ON_TRIP` best-effort, triggers offer timer semantics via `offer_expires_at`. | Redis, PostgreSQL |
+| **Trip & Offer Lifecycle Service** | Enforces allowed state transitions via SQL `WHERE` clauses, optimistic version checks, atomic driver release on `COMPLETED`/`CANCELLED`/decline/timeout, appends `trip_events`. | PostgreSQL, Redis |
+| **Outbox Dispatcher** | Polls `trip_events WHERE dispatched_at IS NULL` in small batches (50 ms tick + post-commit nudge channel), pushes events to WS Hub, marks `dispatched_at = NOW()`. | PostgreSQL, WS Hub |
+| **Background Workers** | **(1) Stale-Driver Reconciler** (5 s): removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in PG so both stores cannot drift. **(2) Offer Timeout Reaper** (5 s): transitions `MATCHED` trips past `offer_expires_at` (30 s) back to `REQUESTED` and re-matches (or `NO_DRIVER_FOUND`). **(3) Epoch Rebuild Coordinator**: triggered on missing/changed `routesync:epoch`; clears untrusted geo data, re-hydrates `ON_TRIP` guards from PG, and rebuilds `drivers:geo` from fresh pings only. | Redis, PostgreSQL, Matcher |
+
+### 2.3 Horizontal Scaling Path (v1 → v2 → v3)
+
+Because **zero correctness state lives in Go process memory**, moving beyond a single instance requires **no changes** to the PostgreSQL schema, matching algorithm, trip state machine, or REST API.
+
+| Dimension | v1 (Single Instance) | v2 (Horizontal Scale: N Instances) | v3 (Hyper-Scale / Multi-Region) |
+| :--- | :--- | :--- | :--- |
+| **Compute** | 1 Go/Gin container | N stateless Go/Gin containers behind L4/L7 LB (no sticky sessions required) | Regional clusters per metro |
+| **WebSocket Fan-Out** | Outbox dispatcher pushes directly to local `Hub` | Outbox dispatcher publishes to **Redis Pub/Sub**; each Go instance subscribes only for its connected users | Dedicated pub/sub tier / sharded gateway fleet |
+| **Outbox Polling** | Single poller on `trip_events` | Multiple pollers using `FOR UPDATE SKIP LOCKED` on `trip_events WHERE dispatched_at IS NULL` | CDC (Debezium) → Kafka/NATS JetStream if multiple downstream consumers emerge |
+| **Matching Contention** | Single PG primary, `SKIP LOCKED` | Same PG primary + PgBouncer (transaction pooling) if connection count grows | Partition by city/cell; dedicated dispatch shards |
+| **Redis Spatial Index** | Single Redis node; cross-key Lua script | Redis Sentinel (HA) or Redis Cluster with **geohash/H3 cell hash tags** (e.g., `{cell:89283082}:geo`) OR pipelined `GEOSEARCH` + `ZMSCORE` | Per-city Redis shards |
+| **Background Reapers** | Plain ticker loops | Guarded by Postgres **advisory locks** (`pg_try_advisory_lock`) or `SKIP LOCKED` batches | Dedicated worker deployment |
+| **Rate Limiting & Epoch** | In-memory bucket + local `expected_epoch` | Edge LB / Redis sliding window + Redis-coordinated epoch key | Regional rate-limit tier |
+
+---
+
+## 3. Data Model
+
+### 3.1 Storage Split: Redis vs. PostgreSQL
+
+| Data | Store | Rationale |
+| :--- | :--- | :--- |
+| Last known driver position `(lat, lon, heading, speed)` | **Redis only** | 1,000 writes/sec of ephemeral telemetry; GPS history is **not persisted in v1** and coordinates are not written to PostgreSQL. |
+| Spatial index of `AVAILABLE` drivers | **Redis (`GEO`)** | Sub-millisecond haversine radius search (`GEOSEARCH`) without PostGIS GiST index bloat. |
+| Driver freshness heartbeats | **Redis (`ZSET`)** | Fast range scans (`ZRANGEBYSCORE`) by server ingestion timestamp. |
+| Fast `driver -> active_trip_id, rider_id` cache | **Redis (`Hash`)** | Avoids a Postgres lookup per GPS ping to route `ON_TRIP` location updates to the rider's WebSocket. |
+| Single-use WebSocket handshake tickets | **Redis (`String` + `EX`)** | Atomic one-time consumption (`GETDEL`) with automatic 30 s expiry. |
+| `routesync:epoch` sentinel | **Redis (`String`)** | Detects missing or changed Redis state on every location write. |
+| Driver master record & authoritative `availability_status` | **PostgreSQL** | Participates in the same ACID transaction as trip assignment/release and stale reconciliation. |
+| Trips, offer expiry, lifecycle timestamps | **PostgreSQL** | Durable system of record; partial unique indexes mathematically prevent double-booking. |
+| `idempotency_keys` (stored HTTP responses) | **PostgreSQL** | Atomic commit alongside `trips` guarantees exact response replay (including `409 NO_DRIVER_FOUND`). |
+| `trip_events` (audit log + outbox) | **PostgreSQL** | Atomic commit with state transitions; enables replay, debugging, and crash-safe WS delivery. |
+
+**Why reject PostgreSQL/PostGIS for hot locations?**  
+Updating 1,000 rows/sec in a GiST-indexed table creates constant page splits, dead tuples, WAL amplification, and lock interference with matching transactions — all unnecessary when Redis GEO handles 10× that load in ~2.5 MB of RAM for 5,000 drivers.
+
+### 3.2 Redis Data Structures
+
+Estimated memory for **5,000 active drivers**: ~**2.5 MB** raw (well under 15 MB including Redis allocator overhead).
+
+| Key | Type | Fields / Score / Member | Purpose |
+| :--- | :--- | :--- | :--- |
+| `drivers:geo` | Sorted Set (GEO) | Member: `driver_id`; Score: geohash `(lon, lat)` | Contains **only online, `AVAILABLE` drivers** with fresh pings since current epoch. Queried by `GEOSEARCH`. |
+| `drivers:heartbeat` | Sorted Set | Member: `driver_id`; Score: `server_now_ms` (Unix ms) | Freshness tracking for all online drivers using server clock (immune to phone clock skew). |
+| `driver:{driver_id}` | Hash | `status` (`OFFLINE`\|`AVAILABLE`\|`ON_TRIP`), `lat`, `lon`, `heading`, `speed`, `client_ts`, `server_ts`, `active_trip_id`, `rider_id` | Last known position (Redis only), out-of-order guard (`client_ts`), and zero-DB WS routing for `ON_TRIP` updates. |
+| `ws:ticket:{ticket}` | String (`EX 30`) | JSON `{"role":"rider|driver","user_id":"uuid"}` | Single-use WS handshake ticket, consumed atomically via `GETDEL`. |
+| `routesync:epoch` | String | UUID generated on boot / rebuild | Checked on every location write; missing or changed value triggers geo rebuild from fresh pings only. |
+
+> **Why not Redis TTL (`EXPIRE`) for stale drivers?**  
+> Redis cannot expire individual members of a Sorted Set / GEO index. Keyspace expiry notifications are unreliable fire-and-forget Pub/Sub that drop events on disconnect. A dedicated `drivers:heartbeat` ZSET scanned by `ZRANGEBYSCORE` is deterministic, crash-safe, and atomic.
+
+### 3.3 PostgreSQL Schema, Indexes & Constraints
+
+```sql
+-- Users (minimal v1 representation)
+CREATE TABLE riders (
+    id          UUID PRIMARY KEY,
+    full_name   TEXT NOT NULL,
+    email       TEXT NOT NULL UNIQUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE drivers (
+    id                  UUID PRIMARY KEY,
+    full_name           TEXT NOT NULL,
+    vehicle_plate       TEXT NOT NULL UNIQUE,
+    availability_status TEXT NOT NULL DEFAULT 'OFFLINE'
+                        CHECK (availability_status IN ('OFFLINE', 'AVAILABLE', 'ON_TRIP')),
+    active_trip_id      UUID NULL, -- FK added after trips table as DEFERRABLE
+    last_seen_at        TIMESTAMPTZ NULL, -- heartbeat timestamp only (NO GPS coordinates in PG)
+    version             BIGINT NOT NULL DEFAULT 1,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_driver_active_trip_consistency CHECK (
+        (availability_status = 'ON_TRIP' AND active_trip_id IS NOT NULL) OR
+        (availability_status <> 'ON_TRIP' AND active_trip_id IS NULL)
+    )
+);
+
+CREATE TABLE trips (
+    id                  UUID PRIMARY KEY,
+    rider_id            UUID NOT NULL REFERENCES riders(id),
+    driver_id           UUID NULL REFERENCES drivers(id),
+    status              TEXT NOT NULL CHECK (status IN (
+                            'REQUESTED',
+                            'MATCHED',          -- offer pending driver acceptance (30 s TTL)
+                            'ACCEPTED',
+                            'IN_PROGRESS',
+                            'COMPLETED',
+                            'CANCELLED',
+                            'NO_DRIVER_FOUND'
+                        )),
+    pickup_lat          DOUBLE PRECISION NOT NULL CHECK (pickup_lat BETWEEN -90 AND 90),
+    pickup_lon          DOUBLE PRECISION NOT NULL CHECK (pickup_lon BETWEEN -180 AND 180),
+    dropoff_lat         DOUBLE PRECISION NULL CHECK (dropoff_lat BETWEEN -90 AND 90),
+    dropoff_lon         DOUBLE PRECISION NULL CHECK (dropoff_lon BETWEEN -180 AND 180),
+    pickup_distance_m   INTEGER NULL CHECK (pickup_distance_m >= 0),
+    idempotency_key     TEXT NOT NULL,
+    match_attempts      SMALLINT NOT NULL DEFAULT 0 CHECK (match_attempts >= 0),
+    excluded_driver_ids UUID[] NOT NULL DEFAULT '{}',
+    offer_expires_at    TIMESTAMPTZ NULL,
+    cancelled_by        TEXT NULL CHECK (cancelled_by IN ('RIDER', 'SYSTEM')),
+    cancel_reason       TEXT NULL,
+    version             INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    requested_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    matched_at          TIMESTAMPTZ NULL,
+    accepted_at         TIMESTAMPTZ NULL,
+    started_at          TIMESTAMPTZ NULL,
+    completed_at        TIMESTAMPTZ NULL,
+    cancelled_at        TIMESTAMPTZ NULL,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_trips_rider_idempotency UNIQUE (rider_id, idempotency_key),
+    CONSTRAINT chk_trip_driver_presence CHECK (
+        (status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS', 'COMPLETED') AND driver_id IS NOT NULL) OR
+        (status IN ('REQUESTED', 'NO_DRIVER_FOUND') AND driver_id IS NULL) OR
+        (status = 'CANCELLED')
+    ),
+    CONSTRAINT chk_trip_offer_expiry CHECK (
+        (status = 'MATCHED' AND offer_expires_at IS NOT NULL) OR
+        (status <> 'MATCHED' AND offer_expires_at IS NULL)
+    ),
+    CONSTRAINT chk_trip_cancelled_by CHECK (
+        (status = 'CANCELLED' AND cancelled_by IS NOT NULL) OR
+        (status <> 'CANCELLED' AND cancelled_by IS NULL)
+    )
+);
+
+-- Deferrable FK allows atomic single-tx driver claim + trip creation
+ALTER TABLE drivers
+    ADD CONSTRAINT fk_drivers_active_trip
+    FOREIGN KEY (active_trip_id) REFERENCES trips(id)
+    DEFERRABLE INITIALLY DEFERRED;
+
+-- HARD INVARIANT: A driver can be on at most ONE active trip at a time.
+CREATE UNIQUE INDEX uq_trips_active_driver
+    ON trips (driver_id)
+    WHERE status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS');
+
+-- HARD INVARIANT: A rider can be on at most ONE active trip at a time.
+CREATE UNIQUE INDEX uq_trips_active_rider
+    ON trips (rider_id)
+    WHERE status IN ('REQUESTED', 'MATCHED', 'ACCEPTED', 'IN_PROGRESS');
+
+-- Operational & query indexes
+CREATE INDEX idx_drivers_on_trip
+    ON drivers (id)
+    WHERE availability_status = 'ON_TRIP';
+
+CREATE INDEX idx_drivers_available
+    ON drivers (id)
+    WHERE availability_status = 'AVAILABLE';
+
+CREATE INDEX idx_trips_offer_expiry
+    ON trips (offer_expires_at)
+    WHERE status = 'MATCHED';
+
+CREATE INDEX idx_trips_requested_reaper
+    ON trips (requested_at)
+    WHERE status = 'REQUESTED';
+
+CREATE INDEX idx_trips_rider_history
+    ON trips (rider_id, requested_at DESC);
+
+CREATE INDEX idx_trips_driver_history
+    ON trips (driver_id, requested_at DESC)
+    WHERE driver_id IS NOT NULL;
+
+-- Stored HTTP responses for POST /v1/trips idempotency
+CREATE TABLE idempotency_keys (
+    rider_id        UUID NOT NULL REFERENCES riders(id),
+    idempotency_key TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    trip_id         UUID NULL REFERENCES trips(id),
+    response_status INTEGER NOT NULL,
+    response_body   JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (rider_id, idempotency_key)
+);
+
+CREATE INDEX idx_idempotency_keys_expires_at
+    ON idempotency_keys (expires_at);
+
+-- Immutable transition audit log + v1 transactional outbox
+CREATE TABLE trip_events (
+    id             BIGSERIAL PRIMARY KEY,
+    trip_id        UUID NOT NULL REFERENCES trips(id),
+    trip_version   INTEGER NOT NULL,
+    from_status    TEXT NULL,
+    to_status      TEXT NOT NULL,
+    actor_type     TEXT NOT NULL CHECK (actor_type IN ('RIDER', 'DRIVER', 'SYSTEM')),
+    actor_id       UUID NULL,
+    reason         TEXT NULL,
+    payload        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    dispatched_at  TIMESTAMPTZ NULL,
+
+    CONSTRAINT uq_trip_events_version UNIQUE (trip_id, trip_version)
+);
+
+-- Tiny partial index: only undispatched rows live here
+CREATE INDEX idx_trip_events_undispatched
+    ON trip_events (id)
+    WHERE dispatched_at IS NULL;
+```
+
+```mermaid
+erDiagram
+    RIDERS ||--o{ TRIPS : "requests"
+    RIDERS ||--o{ IDEMPOTENCY_KEYS : "owns"
+    DRIVERS ||--o{ TRIPS : "assigned_to"
+    DRIVERS ||--o| TRIPS : "active_trip_id"
+    TRIPS ||--|{ TRIP_EVENTS : "emits"
+    TRIPS ||--o| IDEMPOTENCY_KEYS : "cached_response"
+
+    RIDERS {
+        uuid id PK
+        text full_name
+        text email UK
+    }
+    DRIVERS {
+        uuid id PK
+        text availability_status
+        uuid active_trip_id FK
+        timestamptz last_seen_at
+        bigint version
+    }
+    TRIPS {
+        uuid id PK
+        uuid rider_id FK
+        uuid driver_id FK
+        text status
+        timestamptz offer_expires_at
+        text idempotency_key
+        int version
+    }
+    IDEMPOTENCY_KEYS {
+        uuid rider_id PK
+        text idempotency_key PK
+        text request_hash
+        int response_status
+        jsonb response_body
+    }
+    TRIP_EVENTS {
+        bigserial id PK
+        uuid trip_id FK
+        int trip_version
+        text from_status
+        text to_status
+        timestamptz dispatched_at
+    }
+```
+
+> **Note on combining audit log + outbox in `trip_events`:** Keeping `dispatched_at` on `trip_events` avoids maintaining a second table in v1. The partial index `WHERE dispatched_at IS NULL` stays tiny (typically 0–50 entries). If future requirements introduce high-volume retention pruning or multiple independent consumers, splitting out a dedicated `outbox_events` table is a trivial migration.
+
+---
+
+## 4. Matching Algorithm & Offer State Machine
+
+### 4.1 Core Principle: *Redis Suggests, PostgreSQL Decides*
+
+No matter how stale, inconsistent, or wiped Redis becomes, **PostgreSQL alone grants the assignment**.
+
+```mermaid
+sequenceDiagram
+    participant Rider
+    participant API as Gin API / Matcher
+    participant Redis
+    participant PG as PostgreSQL
+    participant Outbox as Outbox Dispatcher
+    participant WS as WS Hub
+    participant Driver
+
+    Rider->>API: POST /v1/trips (Idempotency-Key, pickup)
+    API->>PG: Check idempotency_keys (rider_id, key)
+    alt Stored response found
+        PG-->>API: (status, body, request_hash)
+        API-->>Rider: Replay exact stored HTTP response
+    else New request
+        loop One expansion (5 km -> 10 km)
+            API->>Redis: Lua: GEOSEARCH + filter fresh heartbeats (COUNT 25)
+            Redis-->>API: Ordered candidates [(driver_id, dist_m)...]
+            API->>PG: Atomic CTE (SKIP LOCKED -> UPDATE driver -> INSERT trip MATCHED + trip_events + idempotency_keys)
+            alt Driver claimed (offer created)
+                PG-->>API: Trip row (MATCHED, D1, offer_expires_at=NOW+30s)
+                API->>Redis: Best-effort: ZREM drivers:geo D1; HSET driver:D1 status ON_TRIP
+                API->>Outbox: Non-blocking nudge
+                API-->>Rider: 201 Created (MATCHED, D1)
+                Outbox->>WS: Push trip.state_changed to Rider & D1 (offer pending)
+                WS-->>Driver: Offer notification (30 s countdown)
+            else All candidates busy/locked
+                Note over API,Redis: Best-effort cleanup of stale geo entries; expand 5 km -> 10 km
+            end
+        end
+        alt No candidate claimed in 5 km or 10 km
+            API->>PG: Tx: INSERT trip (NO_DRIVER_FOUND) + trip_events + idempotency_keys (409)
+            API-->>Rider: 409 Conflict (NO_DRIVER_FOUND)
+        end
+    end
+```
+
+### 4.2 Offer State Machine (Within Matching & Dispatch)
+
+When a driver is matched, the trip enters **`MATCHED`** (offer pending) with `offer_expires_at = NOW() + 30s`. While the offer is pending, the driver holds `ON_TRIP` status so **no second trip can be offered to that driver simultaneously**.
+
+1. **Driver accepts (`POST /v1/trips/:id/accept`):** `MATCHED -> ACCEPTED` (SQL verifies `status = 'MATCHED'`, `driver_id = actor_id`, `offer_expires_at > NOW()`, and `version`). Clears `offer_expires_at`.
+2. **Driver declines (`POST /v1/trips/:id/decline`):** `MATCHED -> REQUESTED`, appends `driver_id` to `excluded_driver_ids`, increments `match_attempts`, releases `driver_id` to `AVAILABLE`. Service immediately attempts the next candidate (`5 km`, then `10 km`, excluding `excluded_driver_ids`).
+3. **Offer times out (30 s elapsed):** Background Offer Timeout Reaper scans `WHERE status = 'MATCHED' AND offer_expires_at <= NOW()`, transitions `MATCHED -> REQUESTED`, appends `driver_id` to `excluded_driver_ids`, increments `match_attempts`, marks the unresponsive driver **`OFFLINE`** in PG + Redis, and immediately attempts to match the next candidate.
+4. **No next candidate remaining (or `match_attempts >= 3`):** Transitions `REQUESTED -> NO_DRIVER_FOUND`, appends `trip_events`, pushes update to rider over WebSocket.
+5. **Rider cancels during offer (`POST /v1/trips/:id/cancel`):** Allowed only in `REQUESTED` or `MATCHED`. Releases driver back to `AVAILABLE` if `MATCHED`.
+
+### 4.3 Step-by-Step Claim Algorithm
+
+1. **Idempotency fast-path:** Look up `idempotency_keys` by `(rider_id, idempotency_key)` (see Section 11). If present, verify `request_hash` and replay exact stored `(response_status, response_body)`.
+2. **Candidate discovery (Redis Lua script):**  
+   For radius tiers **`[5 km, 10 km]`** (single expansion):
+   - First check `GET routesync:epoch` matches `expected_epoch`; if missing or changed, trigger epoch rebuild (Section 14) and return `503 Service Unavailable`.
+   - Execute `GEOSEARCH drivers:geo FROMLONLAT $lon $lat BYRADIUS $r km ASC COUNT 25 WITHDIST` (straight-line / haversine).
+   - Skip any `driver_id` in `excluded_driver_ids`.
+   - Read `ZSCORE drivers:heartbeat $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 15,000 ms), **lazily remove** from `drivers:geo` and `drivers:heartbeat` and skip.
+   - Return up to 25 fresh `(driver_id, distance_m)` pairs nearest-first.
+3. **Atomic claim (PostgreSQL single-statement CTE):**  
+   Pass ordered candidate UUIDs `$candidate_ids`, parallel distances `$distances_m`, and trip/idempotency metadata into **one SQL round-trip** (initial match shown; re-match variant uses `UPDATE trips ... WHERE id = $trip_id AND status = 'REQUESTED' AND version = $expected_version` instead of `INSERT`):
+
+```sql
+WITH ranked_candidates AS (
+    SELECT c.driver_id, c.dist_m, c.ord
+    FROM unnest($1::uuid[], $2::int[]) WITH ORDINALITY AS c(driver_id, dist_m, ord)
+),
+locked_driver AS (
+    SELECT d.id, rc.dist_m
+    FROM drivers d
+    JOIN ranked_candidates rc ON rc.driver_id = d.id
+    WHERE d.availability_status = 'AVAILABLE'
+    ORDER BY rc.ord
+    LIMIT 1
+    FOR UPDATE OF d SKIP LOCKED
+),
+inserted_trip AS (
+    INSERT INTO trips (
+        id, rider_id, driver_id, status,
+        pickup_lat, pickup_lon, dropoff_lat, dropoff_lon,
+        pickup_distance_m, idempotency_key, match_attempts,
+        matched_at, offer_expires_at
+    )
+    SELECT
+        $3::uuid, $4::uuid, ld.id, 'MATCHED',
+        $5, $6, $7, $8,
+        ld.dist_m, $9, 1,
+        NOW(), NOW() + INTERVAL '30 seconds'
+    FROM locked_driver ld
+    RETURNING *
+),
+updated_driver AS (
+    UPDATE drivers d
+    SET availability_status = 'ON_TRIP',
+        active_trip_id      = it.id,
+        version             = d.version + 1,
+        updated_at          = NOW()
+    FROM inserted_trip it
+    WHERE d.id = it.driver_id
+    RETURNING d.id
+),
+inserted_event AS (
+    INSERT INTO trip_events (
+        trip_id, trip_version, from_status, to_status,
+        actor_type, actor_id, payload
+    )
+    SELECT
+        it.id, it.version, 'REQUESTED', 'MATCHED',
+        'SYSTEM', NULL,
+        jsonb_build_object(
+            'driver_id', it.driver_id,
+            'pickup_distance_m', it.pickup_distance_m,
+            'offer_expires_at', it.offer_expires_at
+        )
+    FROM inserted_trip it
+    RETURNING id
+),
+inserted_idem AS (
+    INSERT INTO idempotency_keys (
+        rider_id, idempotency_key, request_hash, trip_id,
+        response_status, response_body, expires_at
+    )
+    SELECT
+        it.rider_id, it.idempotency_key, $10, it.id,
+        201,
+        jsonb_build_object('trip_id', it.id, 'status', it.status, 'driver_id', it.driver_id, 'offer_expires_at', it.offer_expires_at),
+        NOW() + INTERVAL '24 hours'
+    FROM inserted_trip it
+    RETURNING rider_id
+)
+SELECT * FROM inserted_trip;
+```
+
+> **Note on PostgreSQL `FOR UPDATE SKIP LOCKED` evaluation order:** PostgreSQL applies `ORDER BY` *before* `FOR UPDATE SKIP LOCKED`, and applies `LIMIT` *after* skipping locked rows. Therefore, if Request A locks candidate #1 (`D1`), concurrent Request B skips `D1`, immediately locks candidate #2 (`D2`), and succeeds in the same round-trip with **zero waiting**.  
+> Because each query locks at most **1 row**, multi-row lock-ordering deadlocks are impossible inside this statement.
+
+4. **Handle outcomes:**
+   - **Row returned (`MATCHED`):** Issue best-effort Redis pipeline (`ZREM drivers:geo D1`, `HSET driver:D1 status ON_TRIP active_trip_id <trip_id> rider_id <rider_id>`), nudge outbox dispatcher, return `201 Created`.
+   - **0 rows returned:** Increment `routesync_match_claim_failures_total{reason="all_busy_or_locked"}` and expand from `5 km` to `10 km`. If `10 km` also returns 0 rows, atomically insert `trips` (`NO_DRIVER_FOUND`) + `trip_events` + `idempotency_keys` (`409`) and return **`409 Conflict` (`NO_DRIVER_FOUND`)**.
+   - **`23505 unique_violation`:**
+     - On `idempotency_keys` PK or `uq_trips_rider_idempotency`: concurrent duplicate retry — re-read `idempotency_keys` and replay the winning response.
+     - On `uq_trips_active_rider`: rider already has an active trip — roll back and return `409 Conflict` (`ACTIVE_TRIP_EXISTS`).
+     - On `uq_trips_active_driver`: impossible unless `drivers.availability_status` drifted out of sync with `trips` — roll back (**zero double-booking**), increment `routesync_match_claim_failures_total{reason="invariant_violation"}`, log at `ERROR`, and retry next candidate.
+
+### 4.4 Proof of Correctness Under Concurrency, Crashes & Retries
+
+| Scenario | Why Double-Booking Cannot Happen |
+| :--- | :--- |
+| **5,000 concurrent requests see the same driver `D1`** | Only one transaction acquires the row lock on `drivers(id=D1)` while `availability_status = 'AVAILABLE'`. All others skip `D1` via `SKIP LOCKED` and grab `D2..Dn`. Even if `drivers` drifted, `uq_trips_active_driver` rejects a second active trip row at the index level. |
+| **Go service crashes after PG `COMMIT`, before Redis `ZREM`** | Redis temporarily still lists `D1` in `drivers:geo` (ghost candidate). Next matcher tries `D1`, Postgres rejects because `availability_status = 'ON_TRIP'`, and matcher cleans up Redis (plus the reconciler fixes stragglers). |
+| **Go service crashes mid-transaction** | PostgreSQL automatically rolls back the uncommitted transaction; neither `drivers` nor `trips` nor `idempotency_keys` changes. |
+| **Redis flushed / restarted / epoch changed** | Next location write detects missing/changed `routesync:epoch`, triggers rebuild from **fresh pings only** while re-hydrating `ON_TRIP` flags from Postgres. During rebuild, matching returns `503`. Even during any sub-second race window, Postgres blocks double-assignment. |
+| **Rider retries timed-out `POST /v1/trips`** | `idempotency_keys` replays the exact stored response (`201` or `409 NO_DRIVER_FOUND`). Distinct keys from the same rider are blocked by `uq_trips_active_rider`. |
+| **Driver offer times out while driver taps Accept** | Both paths guard on `WHERE status = 'MATCHED' AND offer_expires_at > NOW()` (accept) vs `WHERE status = 'MATCHED' AND offer_expires_at <= NOW()` (timeout reaper) plus `version`. Exactly one wins; the loser gets `409` / 0 rows. |
+| **Multiple Go instances (v2)** | Zero in-process mutexes are used for correctness. Postgres serialization and unique indexes hold identically across N instances. |
+
+### 4.5 Rejected Simpler Alternatives
+
+- **`SELECT ... FOR UPDATE` (without `SKIP LOCKED`):** Serializes competing requests head-of-line behind `D1`, exhausting `pgxpool` and destroying p95 latency under contention.
+- **In-process Go `sync.Mutex`:** Breaks across multiple instances and rolling restarts.
+- **Redis-only `SETNX` / Lua lock without DB uniqueness:** Splits source of truth, loses locks on Redis restart/failover, and suffers lease-expiry races under GC pauses/network stalls.
+- **Auto-accept (skipping `MATCHED`):** Leaves riders stranded when a driver's phone is locked, out of signal, or ignoring offers.
+
+---
+
+## 5. Driver Location Ingestion & Stale-Driver Eviction
+
+### 5.1 Ingestion Path
+
+- **Primary transport:** `PUT /v1/drivers/location` (HTTP keep-alive), **batched by the client every 1 to 3 seconds**. Returns `202 Accepted` after validation, rate-limit check, and enqueue.
+- **Secondary transport (optional):** WebSocket frame `{"type": "location.update", ...}` routed into the same `LocationIngestor` (not required for targets).
+- **Batch payload:**
+  ```json
+  {
+    "updates": [
+      {
+        "lat": 12.9716,
+        "lon": 77.5946,
+        "heading": 182.5,
+        "speed_mps": 8.4,
+        "client_ts_ms": 1766203158120
+      }
+    ]
+  }
+  ```
+  *(Driver identity is always taken from the authenticated token, never trusted from the JSON body. Batch size is capped, e.g., max 20 points per request.)*
+- **Validation & clock-skew guard:**
+  - Reject out-of-bounds coordinates (`lat ∉ [-90, 90]`, `lon ∉ [-180, 180]`) with `400 Bad Request`.
+  - Reject timestamps > 30 s in the future or > 60 s in the past relative to server clock.
+  - Always store **`server_now_ms`** as the freshness score in `drivers:heartbeat`.
+- **Status invariant:** Location pings **never** change a driver's `AVAILABLE`/`OFFLINE`/`ON_TRIP` status. Drivers must explicitly call `PATCH /v1/drivers/me/status`.
+
+### 5.2 Micro-Batching & Load Shedding
+
+1. Auth middleware extracts `driver_id`; **per-driver rate limiter** checks token bucket (Section 15), returning `429` if exceeded.
+2. Handler validates coordinates and keeps the newest valid entry per `driver_id` inside the HTTP batch.
+3. Non-blocking enqueue into `ingestor.queue` (bounded, e.g., 4,096 slots). If full, return **`503 Service Unavailable`** (`Retry-After: 1`) and increment `routesync_location_ingest_total{result="shed_overload"}`.
+4. Worker pool (4–8 workers) drains up to 100 items or flushes every **15 ms**, coalescing duplicates per `driver_id`, and sends one pipelined Redis Lua call per unique driver.
+   - Trade-off: an abrupt `SIGKILL` drops at most 15 ms of un-flushed GPS pings (acceptable for ephemeral coordinates; no GPS history persisted in v1).
+
+### 5.3 Redis Location Update Lua Script (Epoch Check + `ON_TRIP` Isolation)
+
+```lua
+-- KEYS[1]: drivers:geo
+-- KEYS[2]: drivers:heartbeat
+-- KEYS[3]: driver:{driver_id}
+-- KEYS[4]: routesync:epoch
+-- ARGV: driver_id, lat, lon, heading, speed, client_ts, server_ts, expected_epoch
+
+-- 1. Check routesync:epoch: missing OR changed triggers rebuild from fresh pings
+local cur_epoch = redis.call('GET', KEYS[4])
+if (not cur_epoch) or (cur_epoch ~= ARGV[8]) then
+    return { -1, cur_epoch or '' }
+end
+
+-- 2. Out-of-order protection using validated client_ts
+local prev_client_ts = tonumber(redis.call('HGET', KEYS[3], 'client_ts') or '0')
+local new_client_ts = tonumber(ARGV[6])
+if new_client_ts < prev_client_ts then
+    return { 0 } -- stale reordered packet, ignore
+end
+
+-- 3. Read current status (location pings NEVER alter status!)
+local status = redis.call('HGET', KEYS[3], 'status') or 'OFFLINE'
+local active_trip_id = redis.call('HGET', KEYS[3], 'active_trip_id') or ''
+local rider_id = redis.call('HGET', KEYS[3], 'rider_id') or ''
+
+-- 4. Update last known position + heartbeat (scored by server_ts!)
+redis.call('HSET', KEYS[3],
+    'lat', ARGV[2],
+    'lon', ARGV[3],
+    'heading', ARGV[4],
+    'speed', ARGV[5],
+    'client_ts', ARGV[6],
+    'server_ts', ARGV[7]
+)
+redis.call('ZADD', KEYS[2], ARGV[7], ARGV[1])
+
+-- 5. ONLY index AVAILABLE drivers in drivers:geo; ON_TRIP updates position only
+if status == 'AVAILABLE' then
+    redis.call('GEOADD', KEYS[1], ARGV[3], ARGV[2], ARGV[1])
+end
+
+return { 1, status, active_trip_id, rider_id }
+```
+
+When `status == 'ON_TRIP'` and `rider_id ~= ''`, the worker forwards the coordinate to the WS Hub for the rider, **throttled to at most 1 push/sec per trip**.
+
+### 5.4 Stale-Driver Eviction (Two-Layer Defense)
+
+Configurable threshold: **`STALE_DRIVER_TTL = 15s`** (5× the max 3 s client batch interval).
+
+1. **Layer 1 — Background Stale-Driver Reconciliation (every 5 s):** Removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in **both Redis and PostgreSQL** (guarded so `ON_TRIP` drivers are never modified; see full details in Section 13).
+2. **Layer 2 — Lazy Read-Time Filter (inside matching Lua):** Drops expired candidates from `GEOSEARCH` results immediately and removes them from `drivers:geo`, even if the background reconciler is delayed.
+
+---
+
+## 6. Trip Lifecycle & State Machine
+
+### 6.1 State Transition Diagram
+
+The v1 lifecycle has **7 states**: `REQUESTED`, `MATCHED` (offer pending), `ACCEPTED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> REQUESTED : Rider requests trip (POST /v1/trips)
+    REQUESTED --> MATCHED : Driver claimed (offer_expires_at = NOW + 30 s)
+    REQUESTED --> NO_DRIVER_FOUND : No candidate in 5 km or 10 km / max attempts
+    REQUESTED --> CANCELLED : Rider cancels (or System)
+
+    MATCHED --> ACCEPTED : Driver accepts before 30 s timeout
+    MATCHED --> REQUESTED : Driver declines OR 30 s offer timeout (re-match)
+    MATCHED --> CANCELLED : Rider cancels (releases driver to AVAILABLE)
+
+    ACCEPTED --> IN_PROGRESS : Driver starts trip
+    IN_PROGRESS --> COMPLETED : Driver completes trip (only allowed exit)
+
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+    NO_DRIVER_FOUND --> [*]
+```
+
+> **Note on synchronous v1 creation:** On `POST /v1/trips`, the service attempts matching inline (`5 km` → `10 km`) and persists directly as `MATCHED` (recording `from_status='REQUESTED', to_status='MATCHED'` in `trip_events`) or `NO_DRIVER_FOUND` (returning `409 Conflict`). Persisting `REQUESTED` as a valid state supports re-matching cleanly after decline/timeout.
+
+### 6.2 Full State Transition Table
+
+Every transition runs inside a PostgreSQL transaction and appends a row to `trip_events`. The rightmost column marks whether the transition guard is enforced directly by a SQL `WHERE` clause.
+
+| # | From State | To State | Actor | Trigger / Endpoint | Driver Status Change (Same Tx) | Enforced by SQL `WHERE` Clause? |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | *(new)* | `MATCHED` | `SYSTEM` | `POST /v1/trips` (claim succeeds) | `AVAILABLE` → `ON_TRIP` | **Yes** (`WHERE d.availability_status = 'AVAILABLE'` + `FOR UPDATE SKIP LOCKED` + `uq_trips_active_driver`) |
+| 2 | *(new)* | `NO_DRIVER_FOUND` | `SYSTEM` | `POST /v1/trips` (5 km & 10 km empty) | None | **Partial** (`INSERT` + `uq_trips_rider_idempotency` / `uq_trips_active_rider`; HTTP returns `409`) |
+| 3 | `REQUESTED` | `MATCHED` | `SYSTEM` | Re-match after decline/timeout | `AVAILABLE` → `ON_TRIP` | **Yes** (`WHERE id = $trip_id AND status = 'REQUESTED' AND version = $v` + driver `AVAILABLE`) |
+| 4 | `REQUESTED` | `NO_DRIVER_FOUND` | `SYSTEM` | Re-match finds no candidates / `match_attempts >= 3` | None | **Yes** (`WHERE id = $trip_id AND status = 'REQUESTED' AND version = $v`) |
+| 5 | `REQUESTED` | `CANCELLED` | `RIDER` / `SYSTEM` | `POST /v1/trips/:id/cancel` | None | **Yes** (`WHERE id = $trip_id AND status IN ('REQUESTED','MATCHED') AND rider_id = $actor_id AND version = $v`) |
+| 6 | `MATCHED` | `ACCEPTED` | `DRIVER` | `POST /v1/trips/:id/accept` | Remains `ON_TRIP` | **Yes** (`WHERE id = $trip_id AND status = 'MATCHED' AND driver_id = $actor_id AND offer_expires_at > NOW() AND version = $v`) |
+| 7 | `MATCHED` | `REQUESTED` | `DRIVER` | `POST /v1/trips/:id/decline` | `ON_TRIP` → `AVAILABLE` (driver added to `excluded_driver_ids`) | **Yes** (`WHERE id = $trip_id AND status = 'MATCHED' AND driver_id = $actor_id AND version = $v`) |
+| 8 | `MATCHED` | `REQUESTED` | `SYSTEM` | 30 s Offer Timeout Reaper | `ON_TRIP` → `OFFLINE` (driver added to `excluded_driver_ids`) | **Yes** (`WHERE id = $trip_id AND status = 'MATCHED' AND offer_expires_at <= NOW() AND version = $v`) |
+| 9 | `MATCHED` | `CANCELLED` | `RIDER` | `POST /v1/trips/:id/cancel` | `ON_TRIP` → `AVAILABLE` | **Yes** (`WHERE id = $trip_id AND status IN ('REQUESTED','MATCHED') AND rider_id = $actor_id AND version = $v`) |
+| 10 | `ACCEPTED` | `IN_PROGRESS` | `DRIVER` | `POST /v1/trips/:id/start` | Remains `ON_TRIP` | **Yes** (`WHERE id = $trip_id AND status = 'ACCEPTED' AND driver_id = $actor_id AND version = $v`) |
+| 11 | `IN_PROGRESS` | `COMPLETED` | `DRIVER` | `POST /v1/trips/:id/complete` | `ON_TRIP` → `AVAILABLE` | **Yes** (`WHERE id = $trip_id AND status = 'IN_PROGRESS' AND driver_id = $actor_id AND version = $v`) |
+
+> **Explicitly disallowed transitions (rejected with `409 Conflict`):**
+> - Rider cancel in `ACCEPTED`, `IN_PROGRESS`, or any terminal state.
+> - Any cancellation or state other than `COMPLETED` once in `IN_PROGRESS`.
+> - Driver accept after `offer_expires_at <= NOW()`.
+> - Any exit from terminal states (`COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`).
+
+### 6.3 Transition Guard Pattern
+
+```sql
+UPDATE trips
+SET status     = $new_status,
+    version    = version + 1,
+    updated_at = NOW()
+    -- plus state-specific timestamp column (and offer_expires_at = NULL when leaving MATCHED)
+WHERE id      = $trip_id
+  AND status  = ANY($allowed_from_statuses)
+  AND version = $expected_version
+  AND (
+      ($actor_type = 'DRIVER' AND driver_id = $actor_id) OR
+      ($actor_type = 'RIDER'  AND rider_id  = $actor_id) OR
+      ($actor_type = 'SYSTEM')
+  )
+  AND ($require_live_offer = FALSE OR offer_expires_at > NOW())
+RETURNING *;
+```
+
+- **0 rows updated:** Read current row to distinguish `404 Not Found`, `403 Forbidden` (wrong actor), and `409 Conflict` (illegal transition, expired offer, or stale `version`).
+- **On release (`COMPLETED`, `MATCHED -> CANCELLED`, decline, timeout):** Update `drivers` in the same tx with `WHERE id = $driver_id AND active_trip_id = $trip_id`, then issue best-effort Redis sync post-commit.
+
+---
+
+## 7. WebSocket Layer
+
+### 7.1 Design Choices & Authentication
+
+- **Library:** `coder/websocket` (formerly `nhooyr.io/websocket`) — native `context.Context` support, clean concurrent read/write semantics.
+- **Role:** Real-time **server-to-client push** for live offers, trip status updates, and throttled driver location. All authoritative state mutations stay on **REST HTTP**.
+- **Single-use ticket auth (no raw user IDs):**
+  1. Authenticated client calls `POST /v1/ws/ticket` (with `Authorization: Bearer <15m-hmac-token>`).
+  2. Server stores a CSPRNG ticket in Redis: `SET ws:ticket:<ticket> '{"role":"rider","user_id":"..."}' EX 30`.
+  3. Client connects to `GET /v1/ws?ticket=<ticket>`.
+  4. Server executes atomic **`GETDEL ws:ticket:<ticket>`**. Missing, expired, or reused ticket → `401 Unauthorized`.
+
+### 7.2 Connection Management
+
+- **Registry:** `Hub` tracks connected sockets keyed by `UserKey{Role: rider|driver, ID: uuid}` → `map[connID]*Client` (max 2–3 sockets per user; evict oldest on overflow).
+- **Safe unregister:** On disconnect, delete *only* the entry matching `connID` so a dying socket cannot delete a freshly reconnected socket for the same user.
+- **Footprint:** 2 goroutines/socket (reader + writer). At **500 concurrent connections**, ~1,000 goroutines and ~10–15 MB RAM.
+- **Delivery guarantee:** At-least-once push via the `trip_events` outbox dispatcher. Every frame carries monotonic `trip_version` and global `event_id` for client deduplication.
+
+### 7.3 Message Schema
+
+```json
+{
+  "type": "trip.state_changed",
+  "event_id": 48219,
+  "trip_id": "9f1c2e7a-...",
+  "trip_version": 3,
+  "ts": "2026-12-20T04:01:12.441Z",
+  "payload": {
+    "from_status": "MATCHED",
+    "to_status": "ACCEPTED",
+    "driver_id": "3c7b9a10-...",
+    "offer_expires_at": null
+  }
+}
+```
+
+| Direction | `type` | Priority | Description |
+| :--- | :--- | :--- | :--- |
+| Server → Client | `trip.state_changed` | **Critical** | Authoritative transition (`MATCHED` offer, `ACCEPTED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`). |
+| Server → Client | `trip.driver_location` | **Ephemeral** | Driver coordinates pushed to rider (throttled ≤ 1 Hz). |
+| Server → Client | `trip.driver_stale` | **Normal** | Warning when assigned driver's heartbeat exceeds 15 s during an active trip. |
+| Server → Client | `system.degraded` | **Normal** | Backend dependency (Redis/PG) temporarily degraded. |
+| Client → Server | `location.update` | **Ephemeral** | Optional driver location uplink (not required for v1 targets). |
+
+### 7.4 Backpressure Handling
+
+- Each `*Client` owns a dedicated writer goroutine draining a bounded channel `send chan outboundMsg` (capacity **64**).
+- **Write deadline:** **5 seconds** per frame.
+- **Priority drop policy:**
+  - **`Ephemeral` (`trip.driver_location`):** Drop immediately if buffer ≥ 32 (50% full); increment `routesync_ws_dropped_ephemeral_total`.
+  - **`Critical` (`trip.state_changed`):** Evict queued ephemeral frames first; if still full, close socket with `1013` (*Try Again Later*) and increment `routesync_ws_slow_client_disconnects_total`. Client reconnects with a new ticket and syncs via `GET /v1/trips/active`.
+
+### 7.5 Heartbeats & Reconnection
+
+- **Server Ping:** Every **25 seconds**.
+- **Read deadline:** **60 seconds**, refreshed on every `Pong` or client message.
+- **Graceful shutdown:** Server sends close frame `1001 Going Away` to every client before exit (Section 16).
+- **Client reconnect:** Exponential backoff with full jitter (`0.5 s → 1 s → 2 s → 4 s → max 30 s`), requesting a fresh WS ticket and syncing authoritative state via `GET /v1/trips/active`.
+
+---
+
+## 8. Failure Modes & User Experience
+
+| Failure | System Behavior | Invariant Impact | What the User Sees |
+| :--- | :--- | :--- | :--- |
+| **Redis down / unreachable** | `/readyz` marks Redis degraded. Matching, WS ticket issuance, and location ingest return `503 Service Unavailable` + `Retry-After`. **Active trip transitions (`ACCEPTED`, `IN_PROGRESS`, `COMPLETED`) keep working** via PostgreSQL. | Zero double-bookings. | New riders: *"Service temporarily unavailable — retry shortly."* Active trips continue; map pin freezes. |
+| **Redis restarted / flushed / epoch changed** | Lua script detects missing or changed `routesync:epoch` → triggers Epoch Rebuild (Section 14): clears untrusted geo data, re-hydrates `ON_TRIP` flags from PG, rebuilds `drivers:geo` solely from fresh pings. Matching returns `503` until rebuild completes. | Zero double-bookings. | Brief pause in new matching while fresh pings repopulate the index. |
+| **PostgreSQL down / pool saturated** | Timeouts fire (Section 12); load shedding returns `503 Service Unavailable` + `Retry-After`. Assignments are **never** silently dropped. Open WS connections emit `system.degraded` (avoiding reconnect storms). Location ingestion continues updating Redis. | Zero double-bookings; uncommitted txs roll back. | *"Temporary connection issue — retrying."* Active trips resume when DB recovers. |
+| **Go service crash (`SIGKILL`) mid-claim** | Uncommitted PG tx rolls back cleanly; driver remains `AVAILABLE` with `active_trip_id = NULL`. Committed txs survive with `trip_events.dispatched_at IS NULL` and replay on restart. | Zero double-bookings; zero stuck `ON_TRIP` drivers. | Brief disconnect; reconnect shows authoritative DB state. |
+| **Client retries timed-out `POST /v1/trips`** | `idempotency_keys` replays the exact stored response (`201` or `409 NO_DRIVER_FOUND`). | Zero duplicate trips. | Same exact response as the original request. |
+| **Driver offline during `MATCHED` offer** | 30 s offer timeout reaper moves `MATCHED -> REQUESTED`, marks driver `OFFLINE`, adds driver to `excluded_driver_ids`, re-matches next candidate (or `NO_DRIVER_FOUND`). | Driver released atomically in PG. | Rider stays on *"Finding your driver…"* and gets next offer; driver sees missed offer and offline state. |
+| **Driver offline during `IN_PROGRESS`** | Trip remains `IN_PROGRESS` (**never auto-cancelled**; only `COMPLETED` allowed). Emits `trip.driver_stale`. | Driver lock preserved. | Rider sees *"Driver signal lost — last updated X s ago."* Driver reconnects and completes trip. |
+| **Rider disconnects** | Trip lifecycle continues unaffected; outbox persists events. | None. | Reconnect fetches new WS ticket and syncs `GET /v1/trips/active`. |
+| **Slow / stalled WS client** | Drops ephemeral frames at 50% queue; closes with `1013` if full of critical frames. | Other 499 clients unaffected. | Client reconnects and resyncs. |
+| **Network partition (v2 multi-instance)** | Partitioned Go instances fail fast (`503`) on DB timeouts. Single-leader Postgres + partial unique index prevents split-brain. | Zero double-bookings. | Load balancer shifts traffic to healthy instances. |
+
+---
+
+## 9. Verification Plan
+
+No target below is claimed as met. Every target is verified via reproducible scripts run against the local Docker Compose stack with **pinned CPU and memory limits** on every container (Go, PostgreSQL, Redis).
+
+### 9.1 Test Environment & Baseline
+
+- Record host specs, Compose `deploy.resources.limits` (CPU/RAM per container), Go version, Postgres `max_connections`/`shared_buffers`, and Redis `maxmemory`.
+- Seed 5,000 drivers + 10,000 riders across a 15 km × 15 km urban grid (uniform and 80%-in-1 km² hot-spot distributions).
+- Clients authenticate using 15 min HMAC tokens and connect WS via `POST /v1/ws/ticket`.
+
+### 9.2 Load, Correctness & Robustness Test Suite
+
+| Test | Profile | Pass Criteria (To Be Measured) |
+| :--- | :--- | :--- |
+| **T1: Sustained Location Ingestion** | 1,000 updates/s sustained for 10 min (client batches every 1–3 s via `PUT /v1/drivers/location`), plus 10% out-of-order timestamps and 1 abusive driver exceeding rate limit. | Zero 5xx errors at 1,000/s; abusive driver receives `429` without affecting others; out-of-order packets do not overwrite newer positions; record p50/p95/p99, Redis CPU/RAM, Go heap. |
+| **T2: Steady-State Match Latency SLA** | **~150 match req/s** + **1,000 loc/s** + **500 open WS connections** for 10 min. | **Target: match p95 < 100 ms** under this steady-state envelope. Record p50/p95/p99 and Redis/PG/WS stage breakdowns. |
+| **T3a: 5,000 Concurrent Match Correctness Test** | 5,000 simultaneous requests released via `sync.WaitGroup` barrier against 100, 500, and 5,000 drivers (hot-spot pickup). | **0 double-bookings** across all SQL invariants. Every request returns unique `201 MATCHED`, `409 NO_DRIVER_FOUND`, or explicit `503` load shed (zero silent drops, zero unhandled 500s). **Latency reported, not gated.** |
+| **T3b: Idempotency Test** | Send identical `POST /v1/trips` with the **same `Idempotency-Key`** twice sequentially and 10× concurrently (both `201 MATCHED` and `409 NO_DRIVER_FOUND` cases), plus a mismatched payload test. | Exactly **one** trip row created; all matching retries return identical HTTP status & body; mismatched payload with reused key returns `422`. |
+| **T3c: Offer Timeout Test** | Match a trip to Driver D1 who never accepts (and verify D2 is available nearby). Also test case where D2 is absent. | Unanswered offer expires within **30 s** (+ reaper tick ≤ 5 s): D1 becomes `OFFLINE`, trip re-matches to **D2** (`MATCHED`). Without D2, trip ends in `NO_DRIVER_FOUND`. Late accept by D1 returns `409`. |
+| **T3d: Crash Test (Mid-Claim `SIGKILL`)** | Run concurrent matching while issuing `docker kill -s SIGKILL` mid-claim; repeat 5 times. Restart service and wait 10 s for outbox & reconciler. | **0 double-bookings**, **0 inconsistent drivers** (Invariant 4 returns 0 rows), `trip_events.dispatched_at IS NULL` drains to 0. |
+| **T4: 500 WebSocket Soak & Backpressure** | 500 concurrent ticket-authenticated WS clients for 30 min + 5 stalled TCP readers + ticket replay attempt. | Reused WS ticket rejected (`401`). Healthy clients remain connected with flat goroutine/RAM footprint; stalled readers trigger ephemeral drops and `1013` close without slowing healthy clients. |
+| **T5: Redis Restart / Flush & Epoch Rebuild Test** | While 50 trips are `ON_TRIP` and 1,000 loc/s runs, execute `FLUSHALL` (and separately `SET routesync:epoch bad-value` and restart container). | Service detects missing/changed epoch, returns `503` briefly during rebuild, ignores old geo data, rebuilds `drivers:geo` from fresh pings, preserves all 50 `ON_TRIP` guards, and yields **0 double-bookings**. |
+| **T6: Graceful Shutdown Test** | During steady-state load (active matches + 100 WS clients), send `SIGTERM` to Go container. | Listener stops accepting new requests immediately; **all in-flight match requests complete** with valid responses before exit; WS clients receive close frame `1001`; pending location batch flushes; exit code 0 within shutdown deadline. |
+| **T7: Stale-Driver Reconciliation Test** | Set 20 drivers `AVAILABLE`, stop pings for 10 of them, keep 10 pinging (and 2 `ON_TRIP` silent). Wait > 15 s + 5 s tick. | The 10 silent `AVAILABLE` drivers become `OFFLINE` in **both Redis and PostgreSQL**; active 10 remain `AVAILABLE`; 2 silent `ON_TRIP` drivers remain `ON_TRIP` (emitting `trip.driver_stale`). |
+
+### 9.3 SQL Invariants (Must Return 0 Rows After Every Test)
+
+**Invariant 1 — Zero driver double-bookings (active snapshot):**
+```sql
+SELECT driver_id, COUNT(*) AS active_trip_count, array_agg(id) AS trip_ids
+FROM trips
+WHERE driver_id IS NOT NULL
+  AND status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS')
+GROUP BY driver_id
+HAVING COUNT(*) > 1;
+```
+
+**Invariant 2 — Zero historical overlapping trips per driver (interval proof):**
+```sql
+WITH driver_trips AS (
+    SELECT
+        id,
+        driver_id,
+        matched_at,
+        COALESCE(completed_at, cancelled_at, NOW()) AS ended_at,
+        LAG(COALESCE(completed_at, cancelled_at))
+            OVER (PARTITION BY driver_id ORDER BY matched_at, id) AS prev_ended_at
+    FROM trips
+    WHERE driver_id IS NOT NULL
+      AND matched_at IS NOT NULL
+)
+SELECT *
+FROM driver_trips
+WHERE prev_ended_at IS NOT NULL
+  AND matched_at < prev_ended_at;
+```
+
+**Invariant 3 — Zero rider double-bookings:**
+```sql
+SELECT rider_id, COUNT(*) AS active_trip_count, array_agg(id) AS trip_ids
+FROM trips
+WHERE status IN ('REQUESTED', 'MATCHED', 'ACCEPTED', 'IN_PROGRESS')
+GROUP BY rider_id
+HAVING COUNT(*) > 1;
+```
+
+**Invariant 4 — `drivers` projection matches `trips` truth:**
+```sql
+SELECT
+    d.id AS driver_id,
+    d.availability_status,
+    d.active_trip_id,
+    t.id AS actual_trip_id,
+    t.status AS trip_status
+FROM drivers d
+FULL OUTER JOIN trips t
+  ON t.driver_id = d.id
+ AND t.status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS')
+WHERE (d.availability_status = 'ON_TRIP' AND (t.id IS NULL OR d.active_trip_id IS DISTINCT FROM t.id))
+   OR (t.id IS NOT NULL AND (d.availability_status IS DISTINCT FROM 'ON_TRIP' OR d.active_trip_id IS DISTINCT FROM t.id));
+```
+
+**Invariant 5 — Outbox drained after settle window (10 s):**
+```sql
+SELECT COUNT(*) AS undispatched_events
+FROM trip_events
+WHERE dispatched_at IS NULL;
+-- Must equal 0
+```
+
+---
+
+## 10. Phased Build Plan
+
+| Phase | Milestone | Deliverables | Exit Criteria |
+| :--- | :--- | :--- | :--- |
+| **Phase 1: Foundation** | Repo, infra, auth & observability | Go/Gin skeleton, `docker-compose.yml` with CPU/RAM limits, migrations (incl. `idempotency_keys`), HMAC 15 min `TokenVerifier`, timeouts, structured logger, `/healthz`, `/readyz`, `/metrics`, graceful shutdown skeleton. | Clean `docker compose up`, migrations apply idempotently, `/readyz` reflects PG/Redis health. |
+| **Phase 2: Location Pipeline** | Ingestion, rate limit & epoch | Client-batched `PUT /v1/drivers/location`, `PATCH /v1/drivers/me/status`, per-driver rate limiter, bounded coalescing batcher with `503` load shedding, Lua script with `routesync:epoch` check + rebuild coordinator, 5 s stale-driver reconciler (Redis + PG). | **T1** & **T7** pass; `ON_TRIP` leak prevention & rate limit verified by unit/integration tests. |
+| **Phase 3: Matching, Offers & Idempotency** | Zero-double-book core | `5 km → 10 km` Redis lookup Lua, single-CTE `SKIP LOCKED` claim + `idempotency_keys` stored responses, `409 NO_DRIVER_FOUND`, full trip REST endpoints (`accept`, `decline`, `start`, `complete`, `cancel`), 30 s offer-timeout reaper. | **T3a**, **T3b**, **T3c** pass all 5 SQL invariants with **0 rows**; illegal state transitions return `409`. |
+| **Phase 4: WebSocket & Outbox** | Live real-time push | `POST /v1/ws/ticket` + `GETDEL`, `coder/websocket` gateway, `Hub` with safe `connID` unregister, priority drop policy, 25 s Ping / 60 s timeout, `trip_events` outbox dispatcher, throttled ≤ 1 Hz `ON_TRIP` push, `GET /v1/trips/active`, close frame `1001` on shutdown. | **T4** passes 500-client soak & ticket replay test; stalled clients isolated. |
+| **Phase 5: Verification & Chaos** | Hardening & benchmarks | Full **T1–T7** suite, recorded benchmark report (steady-state p50/p95/p99 + 5,000-burst report + Compose limits), `SIGKILL` crash drill (**T3d**), Redis `FLUSHALL`/epoch drill (**T5**), graceful shutdown drill (**T6**). | Reproducible report committed; all 5 SQL invariants return 0 rows after every test. |
+| **Phase 6: Horizontal Scale (Post-v1)** | Multi-instance readiness | Redis Pub/Sub WS fan-out, PG advisory locks for single-shot reapers, PgBouncer config, Compose profile with 2+ Go instances behind LB. | **T3a** + **T4** pass across 2+ instances with zero changes to matching/schema. |
+
+---
+
+## 11. Idempotency (`Idempotency-Key`)
+
+- **Scope:** Mandatory `Idempotency-Key` header on `POST /v1/trips` (missing header → `400 Bad Request`; max length 128 bytes).
+- **Storage:** PostgreSQL `idempotency_keys` table keyed by `(rider_id, idempotency_key)` storing `request_hash` (SHA-256 of canonical pickup/dropoff payload), `trip_id`, `response_status`, `response_body`, and `expires_at` (`NOW() + 24 hours`).
+- **Execution flow:**
+  1. Pre-check `idempotency_keys` before calling Redis. If found:
+     - If `request_hash` matches → return exact stored `(response_status, response_body)` with header `Idempotency-Replayed: true`.
+     - If `request_hash` differs → return `422 Unprocessable Entity` (`IDEMPOTENCY_KEY_REUSED`).
+  2. If not found, execute matching and **insert into `idempotency_keys` inside the same transaction** as the `trips` row (covers both `201 MATCHED` and `409 NO_DRIVER_FOUND`).
+  3. On concurrent duplicate race (`23505` on `idempotency_keys` PK), roll back cleanly, re-read `idempotency_keys`, and replay the winning response.
+- **Cleanup:** A lightweight hourly job deletes rows `WHERE expires_at < NOW()` in small batches (e.g., `LIMIT 1000`).
+
+---
+
+## 12. Timeouts & Context Propagation
+
+Every Redis and PostgreSQL call receives the **derived HTTP request `context.Context`** — never `context.Background()` on a request path — so client disconnects, parent deadlines, and graceful shutdown signals cancel downstream work immediately.
+
+| Operation | Context Timeout | On Timeout / Pool Exhaustion |
+| :--- | :--- | :--- |
+| Global HTTP request middleware | `2 s` (`http.Server` ReadHeaderTimeout `5 s`, WriteTimeout `10 s`, IdleTimeout `60 s`) | `504 Gateway Timeout` or `503 Service Unavailable` |
+| `POST /v1/trips` end-to-end match budget | `500 ms` | `503 Service Unavailable` + `Retry-After: 1` (never silently dropped) |
+| Redis `GEOSEARCH` / Lua / `GETDEL` | `50 ms` (pool dial `500 ms`, read/write `100 ms`) | Fail fast; matching returns `503` |
+| PostgreSQL `pgxpool` acquire | `150 ms` (hard cap — prevents queue pile-up) | Immediate `503 Service Unavailable` (load shedding) |
+| PostgreSQL match claim CTE | `250 ms` (`statement_timeout = '300ms'` per tx) | Roll back cleanly; return `503` |
+| PostgreSQL trip transition tx | `500 ms` | Roll back cleanly; return `503` |
+| Background workers (outbox, reconciler, reaper) | `5 s` per tick (derived from service root shutdown context) | Log timeout, release locks, retry next tick |
+| WebSocket write frame | `5 s` per write | Close slow socket |
+
+Load shedding additionally rejects incoming `POST /v1/trips` requests with `503 Service Unavailable` when active in-flight match count exceeds a configured semaphore threshold (e.g., `MAX_INFLIGHT_MATCHES`, tuned in Phase 5 against `pgxpool` size), ensuring **accepted assignments finish deterministically instead of timing out mid-pileup**.
+
+---
+
+## 13. Stale-Driver Reconciliation
+
+Because Redis holds live heartbeats while PostgreSQL holds authoritative `availability_status`, the two stores could drift if a driver disconnects abruptly or a Redis eviction completes without updating Postgres.
+
+- **Schedule:** Every **5 seconds**, single background worker (guarded by PG advisory lock in v2).
+- **Procedure:**
+  1. Query Redis `ZRANGEBYSCORE drivers:heartbeat -inf (server_now_ms - 15000) LIMIT 0 500`.
+  2. For each stale `driver_id`:
+     - Remove from `drivers:geo` and `drivers:heartbeat`.
+     - If Redis `status == 'AVAILABLE'`: set Redis `status = 'OFFLINE'` and execute guarded Postgres update:
+       ```sql
+       UPDATE drivers
+       SET availability_status = 'OFFLINE',
+           last_seen_at        = to_timestamp($2 / 1000.0),
+           version             = version + 1,
+           updated_at          = NOW()
+       WHERE id = $1
+         AND availability_status = 'AVAILABLE'
+         AND active_trip_id IS NULL;
+       ```
+       *(If a matcher claimed the driver concurrently, 0 rows update — `ON_TRIP` is never clobbered.)*
+     - If Redis `status == 'ON_TRIP'`: **do NOT change DB status or cancel the trip**. Emit a rate-limited `trip.driver_stale` WS warning to the rider.
+  3. **Drift backstop (every 30 s):** Scan `drivers WHERE availability_status = 'AVAILABLE'` in small batches and verify each ID has a valid score in `drivers:heartbeat` ≥ `now - 15s`. Any `AVAILABLE` PG driver missing from Redis entirely (e.g., evicted during a transient failure or Redis restart) is marked `OFFLINE` in PG so both stores converge.
+- **Recovery rule:** Because location pings never change status, a reconciled `OFFLINE` driver must explicitly toggle `PATCH /v1/drivers/me/status` (`AVAILABLE`) when returning online.
+
+---
+
+## 14. Redis Epoch & Geo Index Rebuild
+
+- **Sentinel key:** `routesync:epoch` (Redis String holding a UUID). Go caches `expected_epoch` in memory.
+- **Check on every write & read:** Both the location-update Lua script and the matching candidate Lua script compare Redis `GET routesync:epoch` against `expected_epoch`.
+  - **Missing** (Redis restarted without persistence or `FLUSHALL`).
+  - **Changed** (Redis restored from an older snapshot, replaced by another instance, or manually modified).
+- **Rebuild procedure (singleflight-coalesced, blocks matching briefly with `503`):**
+  1. Mark internal readiness flag `rebuilding = true` (new match requests immediately receive `503 Retry-After: 1`).
+  2. Delete untrusted spatial/heartbeat keys (`DEL drivers:geo drivers:heartbeat`). **Old geo data is never trusted.**
+  3. Query PostgreSQL for all active trips (`SELECT driver_id, id, rider_id FROM trips WHERE status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS')`) and write `driver:{id}` hashes with `status = 'ON_TRIP'`, `active_trip_id`, `rider_id` so incoming fresh pings from busy drivers **never** enter `drivers:geo`.
+  4. Leave non-busy drivers out of `drivers:geo`; **repopulate `drivers:geo` and `drivers:heartbeat` exclusively from fresh incoming pings** from drivers whose status is `AVAILABLE`.
+  5. Generate a fresh `new_epoch` UUID, write `SET routesync:epoch <new_epoch>`, update Go's `expected_epoch = new_epoch`, and set `rebuilding = false`.
+- **Observability:** Increment `routesync_redis_epoch_rebuilds_total{reason="missing|changed"}` and emit a `WARN` structured log with duration and count of hydrated `ON_TRIP` drivers.
+
+---
+
+## 15. Per-Driver Location Rate Limiting
+
+- **Purpose:** Protect Redis and the bounded ingest queue from misbehaving/looping mobile clients or burst abuse while leaving normal drivers completely unaffected.
+- **Algorithm:** Per-`driver_id` **token bucket** in Go memory (keyed by authenticated `driver_id`, never spoofable from payload).
+- **Default limits (tuned for 1–3 s client batching):**
+  - Sustained refill rate: **2 requests/sec per driver** (6× headroom over 3 s batches, 2× over 1 s batches).
+  - Burst capacity: **4 requests**.
+  - Idle limiter entries evicted periodically (e.g., every 5 min if unseen > 10 min) so memory stays bounded to active drivers.
+- **Behavior when exceeded:** Immediately reject with **`429 Too Many Requests`** + `Retry-After: 1`, increment `routesync_location_rate_limited_total`, and skip enqueue.
+- **Global overload:** Separate from per-driver limits, if `ingestor.queue` is full, return `503 Service Unavailable`.
+
+---
+
+## 16. Graceful Shutdown
+
+On receiving `SIGINT` or `SIGTERM`, the service executes a deterministic ordered shutdown within a configurable deadline (default **`15 s`**, matched to container `stop_grace_period: 20s`):
+
+1. **Flip readiness:** Mark `/readyz` as `503` (so load balancers stop routing new traffic immediately).
+2. **Stop accepting new HTTP/WS connections:** Call `httpServer.Shutdown(shutdownCtx)` — closes the listener while allowing **all in-flight match and trip requests** to finish naturally.
+3. **Stop background match-generating loops:** Cancel context for offer-timeout reaper and stale-driver reconciler (wait for any active tick to finish its current DB tx cleanly).
+4. **Flush pending location batch:** Stop accepting new items into `ingestor.queue`, drain remaining buffered items (bounded e.g. `2 s`), flush final Redis pipeline.
+5. **Drain outbox dispatcher briefly:** Run one final poll (bounded e.g. `1 s`) to push recently committed `trip_events` before closing sockets.
+6. **Close all WebSocket connections cleanly:** Send RFC 6455 close frame **`1001 Going Away`** (reason `"server shutting down"`) to every connected client and wait for writer goroutines to exit (bounded e.g. `2 s`).
+7. **Close storage pools:** Close `pgxpool` and Redis client, flush structured logger buffer, exit code `0`.
+
+*(If the 15 s deadline expires, force-close remaining sockets, log an `ERROR` listing which phase timed out, and exit non-zero.)*
+
+---
+
+## 17. Structured Logging & Prometheus Metrics
+
+### 17.1 Structured Logging
+
+- **Library:** Go standard library `log/slog` outputting **JSON** to `stdout` (zero extra dependency).
+- **Mandatory correlation fields:** `ts`, `level`, `msg`, `service`, `instance_id`, `request_id`, plus contextual fields where present (`trip_id`, `rider_id`, `driver_id`, `idempotency_key`, `from_status`, `to_status`, `duration_ms`, `epoch`).
+- **Privacy / hygiene:** Never log bearer tokens, HMAC secrets, raw WS tickets, or full GPS coordinate streams at `INFO` level (coordinates only at `DEBUG` when explicitly enabled).
+- **Log level policy:** `INFO` for lifecycle/state transitions and rebuild events; `WARN` for rate-limit spikes, offer timeouts, epoch mismatch, load shedding; `ERROR` for invariant violations, unexpected DB errors, failed shutdown phases.
+
+### 17.2 Prometheus Metrics (`/metrics`)
+
+| Metric | Type | Labels | Purpose |
+| :--- | :--- | :--- | :--- |
+| `routesync_match_duration_seconds` | Histogram | `result` (`matched`\|`no_driver`\|`shed`\|`error`) | End-to-end match latency (buckets: `0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0`). |
+| `routesync_match_redis_seconds` | Histogram | `radius_km` (`5`\|`10`) | Redis candidate lookup sub-timing. |
+| `routesync_match_pg_tx_seconds` | Histogram | `outcome` (`claimed`\|`empty`\|`conflict`\|`error`) | Postgres claim transaction sub-timing. |
+| `routesync_match_claim_failures_total` | Counter | `reason` (`all_busy_or_locked`\|`invariant_violation`\|`pool_timeout`\|`redis_error`\|`epoch_rebuilding`\|`load_shed`\|`active_rider_conflict`) | Tracks claim failures and contention pressure directly. |
+| `routesync_pending_offers` | Gauge | — | Current count of trips in `MATCHED` (offer pending) state, updated by reaper/dispatcher. |
+| `routesync_offer_outcomes_total` | Counter | `outcome` (`accepted`\|`declined`\|`timeout`\|`cancelled`) | Offer conversion and timeout rate. |
+| `routesync_ws_connections_active` | Gauge | `role` (`rider`\|`driver`) | Live WebSocket connection count. |
+| `routesync_ws_dropped_ephemeral_total` | Counter | — | Location frames dropped due to slow clients. |
+| `routesync_ws_slow_client_disconnects_total` | Counter | — | Sockets closed with `1013`. |
+| `routesync_ws_dispatch_lag_seconds` | Histogram | — | Lag from `trip_events.created_at` to WS enqueue. |
+| `routesync_location_ingest_total` | Counter | `result` (`ok`\|`ignored_ooo`\|`rate_limited`\|`shed_overload`\|`epoch_mismatch`) | Ingestion health and backpressure. |
+| `routesync_stale_reconciled_total` | Counter | `outcome` (`marked_offline`\|`race_skipped_on_trip`\|`on_trip_warned`) | Stale-driver reconciliation activity. |
+| `routesync_redis_epoch_rebuilds_total` | Counter | `reason` (`missing`\|`changed`) | Detects Redis resets/flushes immediately. |
+| `routesync_idempotency_replays_total` | Counter | `status` (`201`\|`409`\|`422`) | Tracks client retry replay volume. |
+| `routesync_pgxpool_*` | Gauge / Counter | — | Acquired, idle, empty-acquire count, acquire wait duration. |
+| Go runtime metrics | Standard | — | Goroutines, heap allocation, GC pause quantiles. |

@@ -1,0 +1,24 @@
+# Binaries & build artifacts
+/bin/
+/routesync
+/tmp/
+tmp/
+*.exe
+*.out
+*.test
+
+# Environment files (never commit local secrets)
+.env
+*.env
+.env.*
+!.env.example
+
+# Coverage & profiling
+coverage.out
+*.prof
+
+# IDE / OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
