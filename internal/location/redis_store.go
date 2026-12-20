@@ -86,7 +86,69 @@ end
 
 return { 1, accepted, dropped }
 `
+
+	// matchCandidatesLua checks routesync:epoch, executes GEOSEARCH on drivers:geo,
+	// keeps only drivers in drivers:available and not in drivers:on_trip with a fresh drivers:seen score,
+	// and lazily evicts expired non-ON_TRIP drivers.
+	//
+	// KEYS[1]: drivers:geo
+	// KEYS[2]: drivers:seen
+	// KEYS[3]: drivers:on_trip
+	// KEYS[4]: drivers:available
+	// KEYS[5]: routesync:epoch
+	// ARGV[1]: expected_epoch
+	// ARGV[2]: lng
+	// ARGV[3]: lat
+	// ARGV[4]: radius_km
+	// ARGV[5]: count
+	// ARGV[6]: cutoff_ms (server_now_ms - stale_ttl_ms)
+	matchCandidatesLua = `
+local cur_epoch = redis.call('GET', KEYS[5])
+if (not cur_epoch) or (cur_epoch ~= ARGV[1]) then
+    return { -1, cur_epoch or '' }
+end
+
+local results = redis.call('GEOSEARCH', KEYS[1],
+    'FROMLONLAT', ARGV[2], ARGV[3],
+    'BYRADIUS', ARGV[4], 'km',
+    'ASC',
+    'COUNT', ARGV[5],
+    'WITHDIST'
 )
+
+local cutoff = tonumber(ARGV[6])
+local out = { 1 }
+
+for i = 1, #results do
+    local driver_id = results[i][1]
+    local dist_km = tonumber(results[i][2]) or 0
+    local is_on_trip = redis.call('SISMEMBER', KEYS[3], driver_id)
+    local is_available = redis.call('SISMEMBER', KEYS[4], driver_id)
+    if is_on_trip == 0 and is_available == 1 then
+        local seen = redis.call('ZSCORE', KEYS[2], driver_id)
+        if (not seen) or (tonumber(seen) < cutoff) then
+            redis.call('ZREM', KEYS[1], driver_id)
+            redis.call('ZREM', KEYS[2], driver_id)
+        else
+            local dist_m = math.floor(dist_km * 1000 + 0.5)
+            out[#out + 1] = driver_id
+            out[#out + 1] = dist_m
+        end
+    end
+end
+
+return out
+`
+)
+
+// ErrEpochRebuilding indicates a Redis epoch rebuild failed during candidate discovery.
+var ErrEpochRebuilding = errors.New("redis epoch rebuild failed")
+
+// Candidate represents a fresh, available driver returned by Redis GEOSEARCH.
+type Candidate struct {
+	DriverID  uuid.UUID
+	DistanceM int
+}
 
 // Point is a validated driver location update.
 type Point struct {
@@ -121,8 +183,9 @@ type RedisStore struct {
 	rebuildMu  sync.Mutex
 	rebuilding atomic.Bool
 
-	scriptMu  sync.RWMutex
-	scriptSHA string
+	scriptMu       sync.RWMutex
+	scriptSHA      string
+	matchScriptSHA string
 
 	ready atomic.Bool
 }
@@ -207,14 +270,22 @@ func (s *RedisStore) setExpectedEpoch(epoch string) {
 
 func (s *RedisStore) loadScript(ctx context.Context) error {
 	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
-	defer cancel()
-
 	sha, err := s.client.ScriptLoad(rctx, locationIngestLua).Result()
+	cancel()
 	if err != nil {
 		return err
 	}
+
+	rctx, cancel = context.WithTimeout(ctx, s.opTimeout)
+	matchSHA, err := s.client.ScriptLoad(rctx, matchCandidatesLua).Result()
+	cancel()
+	if err != nil {
+		return err
+	}
+
 	s.scriptMu.Lock()
 	s.scriptSHA = sha
+	s.matchScriptSHA = matchSHA
 	s.scriptMu.Unlock()
 	return nil
 }
@@ -223,6 +294,12 @@ func (s *RedisStore) getScriptSHA() string {
 	s.scriptMu.RLock()
 	defer s.scriptMu.RUnlock()
 	return s.scriptSHA
+}
+
+func (s *RedisStore) getMatchScriptSHA() string {
+	s.scriptMu.RLock()
+	defer s.scriptMu.RUnlock()
+	return s.matchScriptSHA
 }
 
 // IngestBatch executes the location ingestion Lua script synchronously for a single driver's batch.
@@ -555,6 +632,175 @@ func (s *RedisStore) RemoveSeen(ctx context.Context, ids []uuid.UUID) error {
 	defer cancel()
 	if err := s.client.ZRem(rctx, SeenKey, members...).Err(); err != nil {
 		return fmt.Errorf("zrem %s: %w", SeenKey, err)
+	}
+	return nil
+}
+
+// FindCandidates runs the matching candidate discovery Lua script against drivers:geo.
+// On an epoch mismatch it triggers a singleflight rebuild once and retries; if the rebuild
+// fails it returns ErrEpochRebuilding.
+func (s *RedisStore) FindCandidates(ctx context.Context, lat, lng, radiusKM float64, count int, staleTTL time.Duration) ([]Candidate, error) {
+	if count <= 0 {
+		count = 25
+	}
+	expected := s.ExpectedEpoch()
+	candidates, curEpoch, mismatch, err := s.execMatchLua(ctx, expected, lat, lng, radiusKM, count, staleTTL)
+	if err != nil {
+		return nil, err
+	}
+	if !mismatch {
+		return candidates, nil
+	}
+
+	reason := "changed"
+	if curEpoch == "" {
+		reason = "missing"
+	}
+	newEpoch, rebuildErr := s.rebuildEpoch(ctx, expected, reason)
+	if rebuildErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrEpochRebuilding, rebuildErr)
+	}
+
+	candidates, _, mismatch, err = s.execMatchLua(ctx, newEpoch, lat, lng, radiusKM, count, staleTTL)
+	if err != nil {
+		return nil, err
+	}
+	if mismatch {
+		return nil, ErrEpochRebuilding
+	}
+	return candidates, nil
+}
+
+func (s *RedisStore) execMatchLua(ctx context.Context, expectedEpoch string, lat, lng, radiusKM float64, count int, staleTTL time.Duration) ([]Candidate, string, bool, error) {
+	keys := []string{GeoKey, SeenKey, OnTripGuardKey, AvailableGuardKey, EpochKey}
+	cutoffMs := s.now().UTC().Add(-staleTTL).UnixMilli()
+	args := []any{
+		expectedEpoch,
+		strconv.FormatFloat(lng, 'f', -1, 64),
+		strconv.FormatFloat(lat, 'f', -1, 64),
+		strconv.FormatFloat(radiusKM, 'f', -1, 64),
+		strconv.Itoa(count),
+		strconv.FormatInt(cutoffMs, 10),
+	}
+
+	raw, err := s.evalMatchBySHAWithFallback(ctx, keys, args)
+	if err != nil {
+		return nil, "", false, err
+	}
+
+	slice, ok := raw.([]any)
+	if !ok || len(slice) < 1 {
+		return nil, "", false, fmt.Errorf("unexpected match lua response: %#v", raw)
+	}
+
+	code, err := toInt64(slice[0])
+	if err != nil {
+		return nil, "", false, fmt.Errorf("parse match lua status code: %w", err)
+	}
+	if code == -1 {
+		var curEpoch string
+		if len(slice) >= 2 {
+			curEpoch, _ = slice[1].(string)
+		}
+		return nil, curEpoch, true, nil
+	}
+
+	out := make([]Candidate, 0, (len(slice)-1)/2)
+	for i := 1; i+1 < len(slice); i += 2 {
+		idStr, ok := slice[i].(string)
+		if !ok {
+			continue
+		}
+		id, parseErr := uuid.Parse(idStr)
+		if parseErr != nil {
+			continue
+		}
+		distM, parseErr := toInt64(slice[i+1])
+		if parseErr != nil {
+			continue
+		}
+		out = append(out, Candidate{
+			DriverID:  id,
+			DistanceM: int(distM),
+		})
+	}
+	return out, "", false, nil
+}
+
+func (s *RedisStore) evalMatchBySHAWithFallback(ctx context.Context, keys []string, args []any) (any, error) {
+	sha := s.getMatchScriptSHA()
+	if sha != "" {
+		rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+		res, err := s.client.EvalSha(rctx, sha, keys, args...).Result()
+		cancel()
+		if err == nil {
+			return res, nil
+		}
+		if !isNoScriptErr(err) {
+			return nil, fmt.Errorf("evalsha match script: %w", err)
+		}
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+	res, err := s.client.Eval(rctx, matchCandidatesLua, keys, args...).Result()
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("eval match script: %w", err)
+	}
+
+	if loadErr := s.loadScript(ctx); loadErr != nil {
+		s.logger.Warn("failed to reload lua script SHAs", "error", loadErr)
+	}
+	return res, nil
+}
+
+// MarkDriverClaimed runs post-commit after a trip claims a driver:
+// SADD drivers:on_trip, SREM drivers:available, ZREM drivers:geo.
+func (s *RedisStore) MarkDriverClaimed(ctx context.Context, driverID uuid.UUID) error {
+	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+	defer cancel()
+
+	id := driverID.String()
+	pipe := s.client.Pipeline()
+	pipe.SAdd(rctx, OnTripGuardKey, id)
+	pipe.SRem(rctx, AvailableGuardKey, id)
+	pipe.ZRem(rctx, GeoKey, id)
+	if _, err := pipe.Exec(rctx); err != nil {
+		return fmt.Errorf("mark driver claimed in redis: %w", err)
+	}
+	return nil
+}
+
+// MarkDriverReleasedAvailable runs post-commit on decline, rider cancel from MATCHED, or complete:
+// SREM drivers:on_trip, SADD drivers:available. The driver re-enters drivers:geo on their next ping.
+func (s *RedisStore) MarkDriverReleasedAvailable(ctx context.Context, driverID uuid.UUID) error {
+	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+	defer cancel()
+
+	id := driverID.String()
+	pipe := s.client.Pipeline()
+	pipe.SRem(rctx, OnTripGuardKey, id)
+	pipe.SAdd(rctx, AvailableGuardKey, id)
+	if _, err := pipe.Exec(rctx); err != nil {
+		return fmt.Errorf("mark driver released available in redis: %w", err)
+	}
+	return nil
+}
+
+// MarkDriverTimedOutOffline runs post-commit when an offer times out:
+// SREM drivers:on_trip, SREM drivers:available, ZREM drivers:geo, ZREM drivers:seen.
+func (s *RedisStore) MarkDriverTimedOutOffline(ctx context.Context, driverID uuid.UUID) error {
+	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+	defer cancel()
+
+	id := driverID.String()
+	pipe := s.client.Pipeline()
+	pipe.SRem(rctx, OnTripGuardKey, id)
+	pipe.SRem(rctx, AvailableGuardKey, id)
+	pipe.ZRem(rctx, GeoKey, id)
+	pipe.ZRem(rctx, SeenKey, id)
+	if _, err := pipe.Exec(rctx); err != nil {
+		return fmt.Errorf("mark driver timed out offline in redis: %w", err)
 	}
 	return nil
 }

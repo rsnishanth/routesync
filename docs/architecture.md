@@ -188,8 +188,8 @@ Because **zero correctness state lives in Go process memory**, moving beyond a s
 | :--- | :--- | :--- |
 | Last known driver position `(lat, lon, heading, speed)` | **Redis only** | 1,000 writes/sec of ephemeral telemetry; GPS history is **not persisted in v1** and coordinates are not written to PostgreSQL. |
 | Spatial index of `AVAILABLE` drivers | **Redis (`GEO`)** | Sub-millisecond haversine radius search (`GEOSEARCH`) without PostGIS GiST index bloat. |
-| Driver freshness heartbeats | **Redis (`ZSET`)** | Fast range scans (`ZRANGEBYSCORE`) by server ingestion timestamp. |
-| Fast `driver -> active_trip_id, rider_id` cache | **Redis (`Hash`)** | Avoids a Postgres lookup per GPS ping to route `ON_TRIP` location updates to the rider's WebSocket. |
+| Driver freshness heartbeats | **Redis (`ZSET`)** | Fast range scans (`ZRANGEBYSCORE`) by server ingestion timestamp (`drivers:seen`). |
+| Driver admission & busy guards | **Redis (`SET`)** | `drivers:available` and `drivers:on_trip` guard `drivers:geo` writes and matching candidates (no `driver:{id}` hash in Phase 4). |
 | Single-use WebSocket handshake tickets | **Redis (`String` + `EX`)** | Atomic one-time consumption (`GETDEL`) with automatic 30 s expiry. |
 | `routesync:epoch` sentinel | **Redis (`String`)** | Detects missing or changed Redis state on every location write. |
 | Driver master record & authoritative `availability_status` | **PostgreSQL** | Participates in the same ACID transaction as trip assignment/release and stale reconciliation. |
@@ -452,7 +452,7 @@ sequenceDiagram
             API->>PG: Atomic CTE (SKIP LOCKED -> UPDATE driver -> INSERT trip MATCHED + trip_events + idempotency_keys)
             alt Driver claimed (offer created)
                 PG-->>API: Trip row (MATCHED, D1, offer_expires_at=NOW+30s)
-                API->>Redis: Best-effort: ZREM drivers:geo D1; HSET driver:D1 status ON_TRIP
+                API->>Redis: Post-commit: SADD drivers:on_trip D1; SREM drivers:available D1; ZREM drivers:geo D1
                 API->>Outbox: Non-blocking nudge
                 API-->>Rider: 201 Created (MATCHED, D1)
                 Outbox->>WS: Push trip.state_changed to Rider & D1 (offer pending)
@@ -482,14 +482,14 @@ When a driver is matched, the trip enters **`MATCHED`** (offer pending) with `of
 
 1. **Idempotency fast-path:** Look up `idempotency_keys` by `(rider_id, idempotency_key)` (see Section 11). If present, verify `request_hash` and replay exact stored `(response_status, response_body)`.
 2. **Candidate discovery (Redis Lua script):**  
-   For radius tiers **`[5 km, 10 km]`** (single expansion):
-   - First check `GET routesync:epoch` matches `expected_epoch`; if missing or changed, trigger epoch rebuild (Section 14) and return `503 Service Unavailable`.
-   - Execute `GEOSEARCH drivers:geo FROMLONLAT $lon $lat BYRADIUS $r km ASC COUNT 25 WITHDIST` (straight-line / haversine; `drivers:geo` is gated by `drivers:available` and `drivers:on_trip`).
-   - Skip any `driver_id` in `excluded_driver_ids`.
-   - Read `ZSCORE drivers:heartbeat $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 30,000 ms), **lazily remove** from `drivers:geo` and `drivers:heartbeat` and skip.
-   - Return up to 25 fresh `(driver_id, distance_m)` pairs nearest-first.
+   For radius tiers **`[5 km, 10 km]`** (single expansion; `MATCH_RADIUS_KM`, `MATCH_RADIUS_EXPANDED_KM`):
+   - First check `GET routesync:epoch` matches `expected_epoch`; if missing or changed, trigger singleflight epoch rebuild (Section 14) and retry once (return `503 EPOCH_REBUILDING` if rebuild fails). Because rebuild clears `drivers:geo`, matching immediately after `DEL routesync:epoch` returns `409 NO_DRIVER_FOUND` until a driver pings again.
+   - Execute `GEOSEARCH drivers:geo FROMLONLAT $lng $lat BYRADIUS $r km ASC COUNT $count WITHDIST` (straight-line / haversine; `MATCH_CANDIDATE_COUNT = 25`).
+   - Require `SISMEMBER drivers:available $driver_id == 1` and `SISMEMBER drivers:on_trip $driver_id == 0`.
+   - Read `ZSCORE drivers:seen $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 30,000 ms), **lazily remove** from `drivers:geo` and `drivers:seen` and skip.
+   - Return up to `MATCH_CANDIDATE_COUNT` fresh `(driver_id, distance_m)` pairs nearest-first.
 3. **Atomic claim (PostgreSQL single-statement CTE):**  
-   Pass ordered candidate UUIDs `$candidate_ids`, parallel distances `$distances_m`, and trip/idempotency metadata into **one SQL round-trip** (initial match shown; re-match variant uses `UPDATE trips ... WHERE id = $trip_id AND status = 'REQUESTED' AND version = $expected_version` instead of `INSERT`):
+   Pass ordered candidate UUIDs `$candidate_ids`, parallel distances `$distances_m`, excluded driver UUIDs `$excluded_driver_ids`, and trip/idempotency metadata into **one SQL round-trip** (initial match shown; re-match variant uses `UPDATE trips ... WHERE id = $trip_id AND status = 'REQUESTED'` instead of `INSERT`):
 
 ```sql
 WITH ranked_candidates AS (
@@ -501,6 +501,8 @@ locked_driver AS (
     FROM drivers d
     JOIN ranked_candidates rc ON rc.driver_id = d.id
     WHERE d.availability_status = 'AVAILABLE'
+      AND d.active_trip_id IS NULL
+      AND NOT (d.id = ANY($11::uuid[]))
     ORDER BY rc.ord
     LIMIT 1
     FOR UPDATE OF d SKIP LOCKED
@@ -566,8 +568,8 @@ SELECT * FROM inserted_trip;
 > Because each query locks at most **1 row**, multi-row lock-ordering deadlocks are impossible inside this statement.
 
 4. **Handle outcomes:**
-   - **Row returned (`MATCHED`):** Issue best-effort Redis pipeline (`ZREM drivers:geo D1`, `HSET driver:D1 status ON_TRIP active_trip_id <trip_id> rider_id <rider_id>`), nudge outbox dispatcher, return `201 Created`.
-   - **0 rows returned:** Increment `routesync_match_claim_failures_total{reason="all_busy_or_locked"}` and expand from `5 km` to `10 km`. If `10 km` also returns 0 rows, atomically insert `trips` (`NO_DRIVER_FOUND`) + `trip_events` + `idempotency_keys` (`409`) and return **`409 Conflict` (`NO_DRIVER_FOUND`)**.
+   - **Row returned (`MATCHED`):** Issue post-commit Redis pipeline (`SADD drivers:on_trip D1`, `SREM drivers:available D1`, `ZREM drivers:geo D1`; if Redis fails return `503 REDIS_UNAVAILABLE` — PG remains committed, reconciler corrects drift), return `201 Created`.
+   - **0 rows returned:** Expand from `MATCH_RADIUS_KM` (`5 km`) to `MATCH_RADIUS_EXPANDED_KM` (`10 km`). If `10 km` also returns 0 rows, atomically insert `trips` (`NO_DRIVER_FOUND`) + `trip_events` + `idempotency_keys` (`409`) and return **`409 Conflict` (`NO_DRIVER_FOUND`)**.
    - **`23505 unique_violation`:**
      - On `idempotency_keys` PK or `uq_trips_rider_idempotency`: concurrent duplicate retry — re-read `idempotency_keys` and replay the winning response.
      - On `uq_trips_active_rider`: rider already has an active trip — roll back and return `409 Conflict` (`ACTIVE_TRIP_EXISTS`).
@@ -736,7 +738,9 @@ Every transition runs inside a PostgreSQL transaction and appends a row to `trip
 > - Driver accept after `offer_expires_at <= NOW()`.
 > - Any exit from terminal states (`COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`).
 
-### 6.3 Transition Guard Pattern
+### 6.3 Transition Guard Pattern (v1: No Request `version` Field)
+
+In v1, transition endpoints accept **no `version` field** in the request body. Transitions are guarded strictly by allowed `status`, actor, and `offer_expires_at` in SQL `WHERE`, while `trips.version` still increments and is written to `trip_events`:
 
 ```sql
 UPDATE trips
@@ -744,9 +748,8 @@ SET status     = $new_status,
     version    = version + 1,
     updated_at = NOW()
     -- plus state-specific timestamp column (and offer_expires_at = NULL when leaving MATCHED)
-WHERE id      = $trip_id
-  AND status  = ANY($allowed_from_statuses)
-  AND version = $expected_version
+WHERE id     = $trip_id
+  AND status = ANY($allowed_from_statuses)
   AND (
       ($actor_type = 'DRIVER' AND driver_id = $actor_id) OR
       ($actor_type = 'RIDER'  AND rider_id  = $actor_id) OR
@@ -756,8 +759,10 @@ WHERE id      = $trip_id
 RETURNING *;
 ```
 
-- **0 rows updated:** Read current row to distinguish `404 Not Found`, `403 Forbidden` (wrong actor), and `409 Conflict` (illegal transition, expired offer, or stale `version`).
-- **On release (`COMPLETED`, `MATCHED -> CANCELLED`, decline, timeout):** Update `drivers` in the same tx with `WHERE id = $driver_id AND active_trip_id = $trip_id`, then issue best-effort Redis sync post-commit.
+- **0 rows updated:** Read current row to distinguish `404 TRIP_NOT_FOUND`, `403 FORBIDDEN` (wrong actor), `409 OFFER_EXPIRED` (accept after `offer_expires_at <= NOW()`), and `409 INVALID_TRIP_STATE` (illegal transition).
+- **On release (PostgreSQL commit first, then Redis using Phase 3 `503` policy):**
+  - `COMPLETED`, `MATCHED -> CANCELLED`, or driver `decline`: update `drivers` to `AVAILABLE` (`active_trip_id = NULL`) in the same tx; post-commit Redis `SREM drivers:on_trip`, `SADD drivers:available`. **Driver re-enters `drivers:geo` only on their next location ping** (driver apps should ping upon returning to `AVAILABLE`).
+  - Offer timeout (`OFFER_REAPER_INTERVAL = 5s`): update `drivers` to `OFFLINE` (`active_trip_id = NULL`) in the same tx; post-commit Redis `SREM drivers:on_trip`, `SREM drivers:available`, `ZREM drivers:geo`, `ZREM drivers:seen`.
 
 ---
 
@@ -949,7 +954,7 @@ WHERE dispatched_at IS NULL;
 ## 11. Idempotency (`Idempotency-Key`)
 
 - **Scope:** Mandatory `Idempotency-Key` header on `POST /v1/trips` (missing header → `400 Bad Request`; max length 128 bytes).
-- **Storage:** PostgreSQL `idempotency_keys` table keyed by `(rider_id, idempotency_key)` storing `request_hash` (SHA-256 of canonical pickup/dropoff payload), `trip_id`, `response_status`, `response_body`, and `expires_at` (`NOW() + 24 hours`).
+- **Storage:** PostgreSQL `idempotency_keys` table keyed by `(rider_id, idempotency_key)` storing `request_hash` (SHA-256 of canonical `pickup_lat`/`pickup_lng`/`dropoff_lat`/`dropoff_lng` payload), `trip_id`, `response_status`, `response_body`, and `expires_at` (`NOW() + IDEMPOTENCY_TTL`, default `24h`).
 - **Execution flow:**
   1. Pre-check `idempotency_keys` before calling Redis. If found:
      - If `request_hash` matches → return exact stored `(response_status, response_body)` with header `Idempotency-Replayed: true`.
@@ -1103,7 +1108,7 @@ Tokens carry `role` ∈ {`rider`, `driver`, `admin`} and `sub` (subject identifi
 - `X-Request-ID` is **always generated server-side as UUIDv4**; any client-supplied `X-Request-ID` is ignored and never echoed.
 - Availability `status` must be **exact uppercase** `"AVAILABLE"` or `"OFFLINE"`; any other value (including lowercase or padded whitespace) returns `400 INVALID_STATUS`.
 
-### 18.2 Phase 2 Endpoints
+### 18.2 Endpoints (Phases 2–4)
 
 | Method | Path | Allowed Roles | Success | Error Codes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -1113,10 +1118,20 @@ Tokens carry `role` ∈ {`rider`, `driver`, `admin`} and `sub` (subject identifi
 | `GET` | `/v1/drivers/:id` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `500 INTERNAL_ERROR` |
 | `PUT` | `/v1/drivers/location` | `driver` (own ID from token `sub`) | `202 Accepted` (`{"accepted":n,"dropped_out_of_order":m}`) | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `400 BATCH_TOO_LARGE`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `429 RATE_LIMITED`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
 | `PUT` | `/v1/drivers/:id/availability` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `400 INVALID_REQUEST`, `400 INVALID_STATUS`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `409 DRIVER_ON_TRIP`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/riders` | `admin` | `201 Created` | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `409 RIDER_EMAIL_EXISTS`, `500 INTERNAL_ERROR` |
+| `GET` | `/v1/riders/:id` | `admin`, `rider` (own ID) | `200 OK` | `400 INVALID_RIDER_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 RIDER_NOT_FOUND`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips` | `rider` (requires `Idempotency-Key`) | `201 Created` | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `409 NO_DRIVER_FOUND`, `409 ACTIVE_TRIP_EXISTS`, `422 IDEMPOTENCY_KEY_REUSED`, `503 EPOCH_REBUILDING`, `503 LOAD_SHEDDED`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `GET` | `/v1/trips/active` | `rider`, `driver` | `200 OK` | `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `500 INTERNAL_ERROR` |
+| `GET` | `/v1/trips/:id` | `admin`, party `rider`/`driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips/:id/accept` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `409 OFFER_EXPIRED`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips/:id/decline` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips/:id/start` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips/:id/complete` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/trips/:id/cancel` | owning `rider` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
 
 ### 18.3 Canonical Error Codes
 
 All error responses use `{"error":{"code":"<CODE>","message":"<text>","request_id":"<uuidv4>"}}`.
 
 - **Implemented in Phases 2–3:** `UNAUTHORIZED`, `FORBIDDEN`, `INVALID_REQUEST`, `VALIDATION_ERROR`, `BATCH_TOO_LARGE`, `VEHICLE_PLATE_EXISTS`, `DRIVER_NOT_FOUND`, `DRIVER_ON_TRIP`, `INVALID_STATUS`, `INVALID_DRIVER_ID`, `RATE_LIMITED`, `REDIS_UNAVAILABLE`, `INTERNAL_ERROR`.
-- **Planned for Phase 4 (Matching & Trips):** `NO_DRIVER_FOUND`, `ACTIVE_TRIP_EXISTS`, `IDEMPOTENCY_KEY_REUSED`.
+- **Implemented in Phase 4 (Riders, Matching & Trips):** `RIDER_EMAIL_EXISTS`, `RIDER_NOT_FOUND`, `INVALID_RIDER_ID`, `INVALID_TRIP_ID`, `TRIP_NOT_FOUND`, `INVALID_TRIP_STATE`, `OFFER_EXPIRED`, `VERSION_CONFLICT`, `NO_DRIVER_FOUND`, `ACTIVE_TRIP_EXISTS`, `IDEMPOTENCY_KEY_REUSED`, `EPOCH_REBUILDING`, `LOAD_SHEDDED`, `REDIS_UNAVAILABLE`.

@@ -25,6 +25,14 @@ const (
 	defaultRedisOpTimeout         = 50 * time.Millisecond
 	defaultDBQueryTimeout         = 500 * time.Millisecond
 	defaultDBConnectTimeout       = 5 * time.Second
+	defaultMatchRadiusKM          = 5.0
+	defaultMatchRadiusExpandedKM  = 10.0
+	defaultMatchCandidateCount    = 25
+	defaultOfferTTL               = 30 * time.Second
+	defaultMaxMatchAttempts       = 3
+	defaultOfferReaperInterval    = 5 * time.Second
+	defaultMaxInflightMatches     = 200
+	defaultIdempotencyTTL         = 24 * time.Hour
 	minAuthHMACSecretBytes        = 32
 )
 
@@ -45,6 +53,14 @@ type Config struct {
 	RedisOpTimeout         time.Duration
 	DBQueryTimeout         time.Duration
 	DBConnectTimeout       time.Duration
+	MatchRadiusKM          float64
+	MatchRadiusExpandedKM  float64
+	MatchCandidateCount    int
+	OfferTTL               time.Duration
+	MaxMatchAttempts       int
+	OfferReaperInterval    time.Duration
+	MaxInflightMatches     int
+	IdempotencyTTL         time.Duration
 }
 
 // HTTPAddr returns the main API listen address formatted for http.Server.
@@ -141,6 +157,50 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	matchRadiusKM, err := parsePositiveFloat(lookup, "MATCH_RADIUS_KM", defaultMatchRadiusKM)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	matchRadiusExpandedKM, err := parsePositiveFloat(lookup, "MATCH_RADIUS_EXPANDED_KM", defaultMatchRadiusExpandedKM)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	matchCandidateCount, err := parsePositiveInt(lookup, "MATCH_CANDIDATE_COUNT", defaultMatchCandidateCount)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	offerTTL, err := parseDuration(lookup, "OFFER_TTL", defaultOfferTTL)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	maxMatchAttempts, err := parsePositiveInt(lookup, "MAX_MATCH_ATTEMPTS", defaultMaxMatchAttempts)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	offerReaperInterval, err := parseDuration(lookup, "OFFER_REAPER_INTERVAL", defaultOfferReaperInterval)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	maxInflightMatches, err := parsePositiveInt(lookup, "MAX_INFLIGHT_MATCHES", defaultMaxInflightMatches)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	idempotencyTTL, err := parseDuration(lookup, "IDEMPOTENCY_TTL", defaultIdempotencyTTL)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if matchRadiusKM > 0 && matchRadiusExpandedKM > 0 && matchRadiusExpandedKM < matchRadiusKM {
+		errs = append(errs, fmt.Errorf("MATCH_RADIUS_EXPANDED_KM (%v) must be >= MATCH_RADIUS_KM (%v)", matchRadiusExpandedKM, matchRadiusKM))
+	}
+
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -161,6 +221,14 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		RedisOpTimeout:         redisOpTimeout,
 		DBQueryTimeout:         dbQueryTimeout,
 		DBConnectTimeout:       dbConnectTimeout,
+		MatchRadiusKM:          matchRadiusKM,
+		MatchRadiusExpandedKM:  matchRadiusExpandedKM,
+		MatchCandidateCount:    matchCandidateCount,
+		OfferTTL:               offerTTL,
+		MaxMatchAttempts:       maxMatchAttempts,
+		OfferReaperInterval:    offerReaperInterval,
+		MaxInflightMatches:     maxInflightMatches,
+		IdempotencyTTL:         idempotencyTTL,
 	}, nil
 }
 
@@ -184,6 +252,18 @@ func parsePositiveInt(lookup func(string) (string, bool), key string, fallback i
 	val, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || val < 1 {
 		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return val, nil
+}
+
+func parsePositiveFloat(lookup func(string) (string, bool), key string, fallback float64) (float64, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || val <= 0 {
+		return 0, fmt.Errorf("%s must be a positive number, got %q", key, raw)
 	}
 	return val, nil
 }

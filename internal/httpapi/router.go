@@ -14,19 +14,22 @@ const defaultRequestTimeout = 2 * time.Second
 
 // RouterDeps holds explicit dependencies for constructing the Gin router.
 type RouterDeps struct {
-	Logger           *slog.Logger
-	Postgres         Pinger
-	Redis            Pinger
-	Verifier         auth.TokenVerifier
-	Drivers          DriverStore
-	LocationIngestor LocationIngestor
-	AvailSync        AvailabilitySyncer
-	RateLimiter      *DriverRateLimiter
-	LocationMaxBatch int
+	Logger             *slog.Logger
+	Postgres           Pinger
+	Redis              Pinger
+	Verifier           auth.TokenVerifier
+	Drivers            DriverStore
+	Riders             RiderStore
+	Trips              TripService
+	LocationIngestor   LocationIngestor
+	AvailSync          AvailabilitySyncer
+	RateLimiter        *DriverRateLimiter
+	LocationMaxBatch   int
+	MaxInflightMatches int
 }
 
 // NewRouter constructs the Gin HTTP router with Phase 1 health checks, Phase 2 driver routes,
-// and Phase 3 location ingestion.
+// Phase 3 location ingestion, and Phase 4 rider/trip routes.
 func NewRouter(deps RouterDeps) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -44,7 +47,8 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	r.GET("/healthz", h.healthz)
 	r.GET("/readyz", h.readyz)
 
-	if deps.Verifier != nil && (deps.Drivers != nil || deps.LocationIngestor != nil) {
+	hasV1 := deps.Drivers != nil || deps.Riders != nil || deps.Trips != nil || deps.LocationIngestor != nil
+	if deps.Verifier != nil && hasV1 {
 		v1 := r.Group("/v1")
 		v1.Use(authMiddleware(deps.Verifier))
 		{
@@ -57,6 +61,25 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				v1.POST("/drivers", requireRoles(auth.RoleAdmin), dh.createDriver)
 				v1.GET("/drivers/:id", requireRoles(auth.RoleAdmin, auth.RoleDriver), dh.getDriver)
 				v1.PUT("/drivers/:id/availability", requireRoles(auth.RoleAdmin, auth.RoleDriver), dh.setAvailability)
+			}
+			if deps.Riders != nil {
+				rh := &riderHandler{
+					logger: deps.Logger,
+					store:  deps.Riders,
+				}
+				v1.POST("/riders", requireRoles(auth.RoleAdmin), rh.createRider)
+				v1.GET("/riders/:id", requireRoles(auth.RoleAdmin, auth.RoleRider), rh.getRider)
+			}
+			if deps.Trips != nil {
+				th := newTripHandler(deps.Logger, deps.Trips, deps.MaxInflightMatches)
+				v1.POST("/trips", requireRoles(auth.RoleRider), th.createTrip)
+				v1.GET("/trips/active", requireRoles(auth.RoleRider, auth.RoleDriver), th.getActiveTrip)
+				v1.GET("/trips/:id", requireRoles(auth.RoleAdmin, auth.RoleRider, auth.RoleDriver), th.getTrip)
+				v1.POST("/trips/:id/accept", requireRoles(auth.RoleDriver), th.acceptOffer)
+				v1.POST("/trips/:id/decline", requireRoles(auth.RoleDriver), th.declineOffer)
+				v1.POST("/trips/:id/start", requireRoles(auth.RoleDriver), th.startTrip)
+				v1.POST("/trips/:id/complete", requireRoles(auth.RoleDriver), th.completeTrip)
+				v1.POST("/trips/:id/cancel", requireRoles(auth.RoleRider), th.cancelTrip)
 			}
 			if deps.LocationIngestor != nil {
 				maxBatch := deps.LocationMaxBatch

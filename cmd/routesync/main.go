@@ -21,6 +21,8 @@ import (
 	"github.com/rsnishanth/routesync/internal/observability"
 	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	redisplatform "github.com/rsnishanth/routesync/internal/platform/redis"
+	"github.com/rsnishanth/routesync/internal/rider"
+	"github.com/rsnishanth/routesync/internal/trip"
 )
 
 func main() {
@@ -101,16 +103,42 @@ func run() error {
 		reconciler.Run(ctx)
 	}()
 
+	riderStore := rider.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	tripStore := trip.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	tripService := trip.NewService(tripStore, locationStore, logger, trip.Config{
+		MatchRadiusKM:         cfg.MatchRadiusKM,
+		MatchRadiusExpandedKM: cfg.MatchRadiusExpandedKM,
+		MatchCandidateCount:   cfg.MatchCandidateCount,
+		StaleDriverTTL:        cfg.StaleDriverTTL,
+		OfferTTL:              cfg.OfferTTL,
+		MaxMatchAttempts:      cfg.MaxMatchAttempts,
+		OfferReaperInterval:   cfg.OfferReaperInterval,
+		IdempotencyTTL:        cfg.IdempotencyTTL,
+	})
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		tripService.RunReaper(ctx)
+	}()
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		tripService.RunIdempotencyCleanup(ctx)
+	}()
+
 	router := httpapi.NewRouter(httpapi.RouterDeps{
-		Logger:           logger,
-		Postgres:         pgPool,
-		Redis:            redisPinger,
-		Verifier:         signer,
-		Drivers:          driverStore,
-		LocationIngestor: locationStore,
-		AvailSync:        locationStore,
-		RateLimiter:      rateLimiter,
-		LocationMaxBatch: cfg.LocationMaxBatch,
+		Logger:             logger,
+		Postgres:           pgPool,
+		Redis:              redisPinger,
+		Verifier:           signer,
+		Drivers:            driverStore,
+		Riders:             riderStore,
+		Trips:              tripService,
+		LocationIngestor:   locationStore,
+		AvailSync:          locationStore,
+		RateLimiter:        rateLimiter,
+		LocationMaxBatch:   cfg.LocationMaxBatch,
+		MaxInflightMatches: cfg.MaxInflightMatches,
 	})
 
 	apiSrv := &http.Server{

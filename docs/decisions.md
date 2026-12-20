@@ -463,3 +463,56 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
   - **+** Keeps `drivers:geo` clean of `OFFLINE` drivers with zero PostgreSQL reads on location ingestion.
   - **+** `OFFLINE` drivers still have `drivers:seen` and `drivers:last_ts` updated without failing their upload.
   - **−** One extra `SISMEMBER` inside the location Lua script and one extra `SADD`/`SREM` in the availability sync pipeline (negligible overhead).
+
+---
+
+## ADR-031: Phase 4 Offer State Machine (Conditional `WHERE`, No Request `version` in v1)
+
+- **Status:** Accepted (Phase 4)
+- **Context:** Drivers may accept, decline, or ignore offers, and riders may cancel before pickup. Concurrent actions (e.g., late accept racing the offer timeout reaper) must produce exactly one winner without read-then-write bugs.
+- **Decision:** Enforce every transition (`accept`, `decline`, `start`, `complete`, `cancel`, and reaper timeout) via a single conditional SQL `UPDATE` whose `WHERE` clause checks allowed `status`, actor (`driver_id`/`rider_id`), and `offer_expires_at` (`> NOW()` for accept, `<= NOW()` for timeout). Transition request bodies omit `version` in v1; the database still increments `trips.version` and appends a `trip_events` row in the same transaction. On decline/cancel/complete, the driver returns to `AVAILABLE` in PG (`SREM drivers:on_trip`, `SADD drivers:available`) and re-enters `drivers:geo` on their next ping. On timeout, the driver becomes `OFFLINE` in PG and is removed from `drivers:on_trip`, `drivers:available`, `drivers:geo`, and `drivers:seen`.
+- **Alternatives Considered:**
+  - *Requiring clients to send `version` in v1 transition requests:* Deferred to keep the v1 API minimal; SQL `status`, actor, and `offer_expires_at` guards prevent invalid transitions and race double-wins.
+  - *Checking `offer_expires_at` in Go before issuing `UPDATE`:* Rejected as vulnerable to TOCTOU races.
+- **Consequences:**
+  - **+** Deterministic single-winner semantics for accept vs. timeout and cancel vs. accept.
+  - **−** Returning drivers are absent from `drivers:geo` until their next location ping arrives (documented for driver apps).
+
+---
+
+## ADR-032: Single-Statement CTE Claim Transaction (Initial Match & Re-Match)
+
+- **Status:** Accepted (Phase 4; implements `ADR-002`)
+- **Context:** High contention on nearby drivers causes lock queuing if requests lock one candidate at a time or use plain `FOR UPDATE`.
+- **Decision:** Pass up to `MATCH_CANDIDATE_COUNT` (25) ordered `(driver_id, distance_m)` pairs from Redis `GEOSEARCH` into a single-statement PostgreSQL CTE using `unnest($1::uuid[], $2::int[]) WITH ORDINALITY`, filtering `d.availability_status = 'AVAILABLE' AND NOT (d.id = ANY($excluded_driver_ids))`, with `ORDER BY rc.ord LIMIT 1 FOR UPDATE OF d SKIP LOCKED`. The same statement creates/updates `trips` (`MATCHED`, `offer_expires_at = NOW() + OFFER_TTL`), updates `drivers` (`ON_TRIP`, `active_trip_id`), appends `trip_events`, and (for initial match) writes `idempotency_keys` atomically.
+- **Alternatives Considered:**
+  - *Looping one transaction per candidate:* Rejected; multiplies round-trips and fails to leverage `SKIP LOCKED` ordering in one shot.
+- **Consequences:**
+  - **+** Zero head-of-line lock blocking and zero multi-row deadlocks.
+  - **+** Atomic consistency across `trips`, `drivers`, `trip_events`, and `idempotency_keys`.
+
+---
+
+## ADR-033: Stored-Response Idempotency Replay & Hourly Cleanup
+
+- **Status:** Accepted (Phase 4; implements `ADR-010`)
+- **Context:** Retries of `POST /v1/trips` must return the exact outcome of the first request (`201 MATCHED` or `409 NO_DRIVER_FOUND`) without leaking subsequent mutations or creating duplicate trips.
+- **Decision:** Require `Idempotency-Key` (non-empty, ≤ 128 bytes) on `POST /v1/trips`. Compute SHA-256 of canonical `(pickup_lat, pickup_lng, dropoff_lat, dropoff_lng)`. Fast-path lookup returns stored `(response_status, response_body)` with `Idempotency-Replayed: true` if hashes match, or `422 IDEMPOTENCY_KEY_REUSED` if hashes differ. Insert into `idempotency_keys` (TTL `IDEMPOTENCY_TTL=24h`) in the same transaction as the trip outcome (`201` or `409`). Concurrent duplicate races hitting `23505` on `idempotency_keys` PK or `uq_trips_rider_idempotency` re-read and replay the winning row. An hourly goroutine deletes expired rows in bounded batches.
+- **Alternatives Considered:**
+  - *Redis-only idempotency storage:* Rejected; Redis loss would drop replay safety for committed Postgres trips.
+- **Consequences:**
+  - **+** Exact replay across crashes, retries, and concurrent duplicates.
+  - **−** Adds one PK lookup before matching and one hourly cleanup batch query.
+
+---
+
+## ADR-034: Non-Blocking Semaphore Load Shedding on `POST /v1/trips`
+
+- **Status:** Accepted (Phase 4; implements `ADR-015`)
+- **Context:** Bursts of concurrent `POST /v1/trips` requests can saturate Go goroutines, Redis, and PostgreSQL connections before requests finish.
+- **Decision:** Guard `POST /v1/trips` with a buffered-channel semaphore sized to `MAX_INFLIGHT_MATCHES` (default `200`). Non-blocking acquire immediately rejects overflow with `503 Service Unavailable` (`LOAD_SHEDDED`), `Retry-After: 1`, and the standard error body. Released via `defer` after the request finishes so accepted assignments always complete deterministically.
+- **Alternatives Considered:**
+  - *Unbounded queueing:* Rejected; hides overload and causes cascading timeouts.
+- **Consequences:**
+  - **+** Hard cap on concurrent match execution; zero silent drops of accepted assignments.
+  - **−** Callers must retry `503` responses safely using the same `Idempotency-Key`.

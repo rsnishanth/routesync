@@ -72,6 +72,30 @@ func TestLoadFrom_Defaults(t *testing.T) {
 	if cfg.DBConnectTimeout != 5*time.Second {
 		t.Errorf("expected DBConnectTimeout 5s, got %s", cfg.DBConnectTimeout)
 	}
+	if cfg.MatchRadiusKM != 5 {
+		t.Errorf("expected MatchRadiusKM 5, got %v", cfg.MatchRadiusKM)
+	}
+	if cfg.MatchRadiusExpandedKM != 10 {
+		t.Errorf("expected MatchRadiusExpandedKM 10, got %v", cfg.MatchRadiusExpandedKM)
+	}
+	if cfg.MatchCandidateCount != 25 {
+		t.Errorf("expected MatchCandidateCount 25, got %d", cfg.MatchCandidateCount)
+	}
+	if cfg.OfferTTL != 30*time.Second {
+		t.Errorf("expected OfferTTL 30s, got %s", cfg.OfferTTL)
+	}
+	if cfg.MaxMatchAttempts != 3 {
+		t.Errorf("expected MaxMatchAttempts 3, got %d", cfg.MaxMatchAttempts)
+	}
+	if cfg.OfferReaperInterval != 5*time.Second {
+		t.Errorf("expected OfferReaperInterval 5s, got %s", cfg.OfferReaperInterval)
+	}
+	if cfg.MaxInflightMatches != 200 {
+		t.Errorf("expected MaxInflightMatches 200, got %d", cfg.MaxInflightMatches)
+	}
+	if cfg.IdempotencyTTL != 24*time.Hour {
+		t.Errorf("expected IdempotencyTTL 24h, got %s", cfg.IdempotencyTTL)
+	}
 }
 
 func TestLoadFrom_CustomValues(t *testing.T) {
@@ -88,6 +112,14 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	env["REDIS_OP_TIMEOUT"] = "75ms"
 	env["DB_QUERY_TIMEOUT"] = "750ms"
 	env["DB_CONNECT_TIMEOUT"] = "8s"
+	env["MATCH_RADIUS_KM"] = "3.5"
+	env["MATCH_RADIUS_EXPANDED_KM"] = "12"
+	env["MATCH_CANDIDATE_COUNT"] = "40"
+	env["OFFER_TTL"] = "45s"
+	env["MAX_MATCH_ATTEMPTS"] = "4"
+	env["OFFER_REAPER_INTERVAL"] = "2s"
+	env["MAX_INFLIGHT_MATCHES"] = "50"
+	env["IDEMPOTENCY_TTL"] = "12h"
 
 	cfg, err := config.LoadFrom(mapLookup(env))
 	if err != nil {
@@ -129,6 +161,30 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	}
 	if cfg.DBConnectTimeout != 8*time.Second {
 		t.Errorf("expected DBConnectTimeout 8s, got %s", cfg.DBConnectTimeout)
+	}
+	if cfg.MatchRadiusKM != 3.5 {
+		t.Errorf("expected MatchRadiusKM 3.5, got %v", cfg.MatchRadiusKM)
+	}
+	if cfg.MatchRadiusExpandedKM != 12 {
+		t.Errorf("expected MatchRadiusExpandedKM 12, got %v", cfg.MatchRadiusExpandedKM)
+	}
+	if cfg.MatchCandidateCount != 40 {
+		t.Errorf("expected MatchCandidateCount 40, got %d", cfg.MatchCandidateCount)
+	}
+	if cfg.OfferTTL != 45*time.Second {
+		t.Errorf("expected OfferTTL 45s, got %s", cfg.OfferTTL)
+	}
+	if cfg.MaxMatchAttempts != 4 {
+		t.Errorf("expected MaxMatchAttempts 4, got %d", cfg.MaxMatchAttempts)
+	}
+	if cfg.OfferReaperInterval != 2*time.Second {
+		t.Errorf("expected OfferReaperInterval 2s, got %s", cfg.OfferReaperInterval)
+	}
+	if cfg.MaxInflightMatches != 50 {
+		t.Errorf("expected MaxInflightMatches 50, got %d", cfg.MaxInflightMatches)
+	}
+	if cfg.IdempotencyTTL != 12*time.Hour {
+		t.Errorf("expected IdempotencyTTL 12h, got %s", cfg.IdempotencyTTL)
 	}
 }
 
@@ -204,6 +260,16 @@ func TestLoadFrom_InvalidValues(t *testing.T) {
 		{name: "zero REDIS_OP_TIMEOUT", key: "REDIS_OP_TIMEOUT", value: "0s", wantContain: "REDIS_OP_TIMEOUT"},
 		{name: "invalid DB_QUERY_TIMEOUT", key: "DB_QUERY_TIMEOUT", value: "-1ms", wantContain: "DB_QUERY_TIMEOUT"},
 		{name: "invalid DB_CONNECT_TIMEOUT", key: "DB_CONNECT_TIMEOUT", value: "0s", wantContain: "DB_CONNECT_TIMEOUT"},
+		{name: "invalid MATCH_RADIUS_KM", key: "MATCH_RADIUS_KM", value: "0", wantContain: "MATCH_RADIUS_KM"},
+		{name: "non-numeric MATCH_RADIUS_KM", key: "MATCH_RADIUS_KM", value: "abc", wantContain: "MATCH_RADIUS_KM"},
+		{name: "invalid MATCH_RADIUS_EXPANDED_KM", key: "MATCH_RADIUS_EXPANDED_KM", value: "-1", wantContain: "MATCH_RADIUS_EXPANDED_KM"},
+		{name: "expanded radius smaller than base", key: "MATCH_RADIUS_EXPANDED_KM", value: "3", wantContain: "MATCH_RADIUS_EXPANDED_KM"},
+		{name: "invalid MATCH_CANDIDATE_COUNT", key: "MATCH_CANDIDATE_COUNT", value: "0", wantContain: "MATCH_CANDIDATE_COUNT"},
+		{name: "invalid OFFER_TTL", key: "OFFER_TTL", value: "bad", wantContain: "OFFER_TTL"},
+		{name: "invalid MAX_MATCH_ATTEMPTS", key: "MAX_MATCH_ATTEMPTS", value: "0", wantContain: "MAX_MATCH_ATTEMPTS"},
+		{name: "invalid OFFER_REAPER_INTERVAL", key: "OFFER_REAPER_INTERVAL", value: "-1s", wantContain: "OFFER_REAPER_INTERVAL"},
+		{name: "invalid MAX_INFLIGHT_MATCHES", key: "MAX_INFLIGHT_MATCHES", value: "0", wantContain: "MAX_INFLIGHT_MATCHES"},
+		{name: "invalid IDEMPOTENCY_TTL", key: "IDEMPOTENCY_TTL", value: "0h", wantContain: "IDEMPOTENCY_TTL"},
 		{name: "invalid LOG_LEVEL", key: "LOG_LEVEL", value: "verbose", wantContain: "LOG_LEVEL"},
 	}
 

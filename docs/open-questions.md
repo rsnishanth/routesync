@@ -145,3 +145,55 @@ All items below are **RESOLVED** for Phase 3 and beyond (superseding earlier pla
 ### P3-9: Redis Operation Timeout (`REDIS_OP_TIMEOUT`) — **RESOLVED**
 - **Decision:** Every Redis call uses a context timeout configured via `REDIS_OP_TIMEOUT` (default `50ms`, matching `architecture.md` §12).
 - **Rationale:** Prevents stalled Redis calls from pinning request goroutines or delaying shutdown, consistent with `DB_QUERY_TIMEOUT`.
+
+---
+
+## Addendum: Phase 4 defaults
+
+All items below are **RESOLVED** for Phase 4 and beyond (superseding earlier placeholder values where noted).
+
+### P4-1: Matching Radii & Candidate Count — **RESOLVED**
+- **Decision:** `MATCH_RADIUS_KM=5`, `MATCH_RADIUS_EXPANDED_KM=10` (one expansion, then `409 NO_DRIVER_FOUND`), `MATCH_CANDIDATE_COUNT=25` per `GEOSEARCH`.
+- **Rationale:** Keeps spatial queries bounded and predictable while giving dense urban areas up to 25 nearest candidates per tier before expanding once.
+
+### P4-2: Offer TTL, Max Match Attempts & Offer Reaper — **RESOLVED**
+- **Decision:** `OFFER_TTL=30s`, `MAX_MATCH_ATTEMPTS=3` per trip (after that, `NO_DRIVER_FOUND`), and `OFFER_REAPER_INTERVAL=5s`. Offer expiry is enforced strictly inside the SQL `UPDATE ... WHERE` clause (`offer_expires_at > NOW()` for accept vs `offer_expires_at <= NOW()` for reaper), never in application code.
+- **Rationale:** Gives drivers a fair window to respond without stranding riders, eliminates race conditions between late accept and timeout expiry, and keeps reaper overhead small.
+
+### P4-3: Load Shedding (`MAX_INFLIGHT_MATCHES`) — **RESOLVED**
+- **Decision:** Bounded semaphore of `MAX_INFLIGHT_MATCHES=200` on `POST /v1/trips`. Requests exceeding the limit fail fast with `503 Service Unavailable` (`LOAD_SHEDDED`) and `Retry-After: 1` using the standard error body.
+- **Rationale:** Caps concurrent matching work before connection pool exhaustion while guaranteeing accepted assignments finish deterministically and are never silently dropped.
+
+### P4-4: Idempotency (`IDEMPOTENCY_TTL`) — **RESOLVED**
+- **Decision:** `IDEMPOTENCY_TTL=24h`. Same `(rider_id, Idempotency-Key)` and request hash replays the stored HTTP status and JSON body (`Idempotency-Replayed: true`). Same key with a different request hash returns `422 IDEMPOTENCY_KEY_REUSED`. Hourly background cleanup deletes expired rows (`expires_at < NOW()`).
+- **Rationale:** Protects against client retries on network timeouts (including `409 NO_DRIVER_FOUND`) without unbounded table growth.
+
+### P4-5: Endpoint Roles & API Shapes — **RESOLVED**
+- **Decision:**
+  - `POST /v1/riders`: `admin` only.
+  - `GET /v1/riders/:id`: `admin` or the rider themself (`sub == :id`).
+  - `POST /v1/trips`: `rider` only (mandatory `Idempotency-Key` header, body fields `pickup_lat`, `pickup_lng`, optional `dropoff_lat`, `dropoff_lng`, mapped to `pickup_lon`/`dropoff_lon` in the store layer).
+  - `GET /v1/trips/:id`: `admin` (any trip), or `rider`/`driver` if party to the trip.
+  - `GET /v1/trips/active`: `rider` or `driver` (their own active trip).
+  - `POST /v1/trips/:id/accept`, `/decline`, `/start`, `/complete`: assigned `driver` only.
+  - `POST /v1/trips/:id/cancel`: owning `rider` only (allowed in `REQUESTED` or `MATCHED`).
+  - Transition endpoints take **no `version` field** in v1; SQL `WHERE` enforces status, actor, and `offer_expires_at`, while `version` still increments on every transition and is written to `trip_events`.
+- **Rationale:** Least-privilege RBAC aligned with `ADR-025`, simpler v1 client contract for transitions, and consistent `lng` naming across API endpoints.
+
+### P4-6: Redis Keys & Sync Policy (Claim, Decline, Cancel, Complete, Timeout) — **RESOLVED**
+- **Decision:** Phase 4 uses `drivers:geo`, `drivers:seen`, `drivers:available`, `drivers:on_trip`, `drivers:last_ts`, and `routesync:epoch` (no `driver:{id}` hash in Phase 4).
+  - On **claim**: `SADD drivers:on_trip`, `SREM drivers:available`, `ZREM drivers:geo`.
+  - On **decline**, **rider cancel from `MATCHED`**, or **complete**: `SREM drivers:on_trip`, `SADD drivers:available`. The driver re-enters `drivers:geo` only on their next location ping (clients should send a ping upon returning to available).
+  - On **offer timeout**: driver becomes `OFFLINE` in PG; Redis executes `SREM drivers:on_trip`, `SREM drivers:available`, `ZREM drivers:geo`, `ZREM drivers:seen`.
+  - Redis updates run after the PostgreSQL commit using the Phase 3 `503 REDIS_UNAVAILABLE` policy; the reconciler repairs drift.
+- **Rationale:** Avoids stale `drivers:geo` coordinates after a trip and preserves PostgreSQL as sole source of truth without distributed transactions.
+
+### P4-7: Epoch Check on Matching — **RESOLVED**
+- **Decision:** `POST /v1/trips` checks `routesync:epoch` inside the candidate-discovery Lua script. On mismatch, it runs the singleflight epoch rebuild once and continues; if the rebuild fails, return `503 EPOCH_REBUILDING`. `drivers:available` is not cleared on rebuild (PostgreSQL re-checks `availability_status = 'AVAILABLE'` in the claim CTE). Because rebuild clears `drivers:geo`, a match immediately after `DEL routesync:epoch` returns `409 NO_DRIVER_FOUND` until a driver sends a fresh ping.
+- **Rationale:** Guarantees untrusted geo data is never used for matching while preventing `ON_TRIP` leaks during rebuilds.
+
+### P4-8: `pgxpool` Acquire Cap (`150 ms`) — **DEFERRED**
+- **Decision:** Still **DEFERRED**; not implemented in Phase 4.
+
+### P4-9: No Schema Migration Required — **RESOLVED**
+- **Decision:** `migrations/000001_init_schema.up.sql` already contains every table, column, constraint, and index required for Phase 4. No migration is added or edited.
