@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/auth"
@@ -19,10 +20,12 @@ import (
 	"github.com/rsnishanth/routesync/internal/httpapi"
 	"github.com/rsnishanth/routesync/internal/location"
 	"github.com/rsnishanth/routesync/internal/observability"
+	"github.com/rsnishanth/routesync/internal/outbox"
 	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	redisplatform "github.com/rsnishanth/routesync/internal/platform/redis"
 	"github.com/rsnishanth/routesync/internal/rider"
 	"github.com/rsnishanth/routesync/internal/trip"
+	"github.com/rsnishanth/routesync/internal/ws"
 )
 
 func main() {
@@ -126,6 +129,20 @@ func run() error {
 		tripService.RunIdempotencyCleanup(ctx)
 	}()
 
+	wsTickets := ws.NewTicketStore(redisClient, cfg.WSTicketTTL, cfg.RedisOpTimeout)
+	wsHub := ws.NewHub(logger, ws.ClientConfig{
+		SendBuffer:   cfg.WSSendBuffer,
+		PingInterval: cfg.WSPingInterval,
+		PongTimeout:  cfg.WSPongTimeout,
+	})
+	outboxStore := outbox.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	outboxDispatcher := outbox.NewDispatcher(outboxStore, wsHub, logger, cfg.OutboxBatch, cfg.OutboxPollInterval)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		outboxDispatcher.Run(ctx)
+	}()
+
 	router := httpapi.NewRouter(httpapi.RouterDeps{
 		Logger:             logger,
 		Postgres:           pgPool,
@@ -134,6 +151,8 @@ func run() error {
 		Drivers:            driverStore,
 		Riders:             riderStore,
 		Trips:              tripService,
+		WSTickets:          wsTickets,
+		WSHub:              wsHub,
 		LocationIngestor:   locationStore,
 		AvailSync:          locationStore,
 		RateLimiter:        rateLimiter,
@@ -204,6 +223,10 @@ func run() error {
 	case <-bgDone:
 	case <-shutdownCtx.Done():
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("background workers shutdown: %w", shutdownCtx.Err()))
+	}
+
+	if err := wsHub.CloseAll(shutdownCtx, websocket.StatusGoingAway, "server shutting down"); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("websocket hub shutdown: %w", err))
 	}
 
 	if shutdownErr != nil {

@@ -33,6 +33,12 @@ const (
 	defaultOfferReaperInterval    = 5 * time.Second
 	defaultMaxInflightMatches     = 200
 	defaultIdempotencyTTL         = 24 * time.Hour
+	defaultWSSendBuffer           = 64
+	defaultWSPingInterval         = 20 * time.Second
+	defaultWSPongTimeout          = 30 * time.Second
+	defaultWSTicketTTL            = 30 * time.Second
+	defaultOutboxBatch            = 100
+	defaultOutboxPollInterval     = 200 * time.Millisecond
 	minAuthHMACSecretBytes        = 32
 )
 
@@ -61,6 +67,12 @@ type Config struct {
 	OfferReaperInterval    time.Duration
 	MaxInflightMatches     int
 	IdempotencyTTL         time.Duration
+	WSSendBuffer           int
+	WSPingInterval         time.Duration
+	WSPongTimeout          time.Duration
+	WSTicketTTL            time.Duration
+	OutboxBatch            int
+	OutboxPollInterval     time.Duration
 }
 
 // HTTPAddr returns the main API listen address formatted for http.Server.
@@ -197,6 +209,36 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	wsSendBuffer, err := parsePositiveInt(lookup, "WS_SEND_BUFFER", defaultWSSendBuffer)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	wsPingInterval, err := parseDuration(lookup, "WS_PING_INTERVAL", defaultWSPingInterval)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	wsPongTimeout, err := parseDuration(lookup, "WS_PONG_TIMEOUT", defaultWSPongTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	wsTicketTTL, err := parseDuration(lookup, "WS_TICKET_TTL", defaultWSTicketTTL)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	outboxBatch, err := parsePositiveInt(lookup, "OUTBOX_BATCH", defaultOutboxBatch)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	outboxPollInterval, err := parseDuration(lookup, "OUTBOX_POLL_INTERVAL", defaultOutboxPollInterval)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	if matchRadiusKM > 0 && matchRadiusExpandedKM > 0 && matchRadiusExpandedKM < matchRadiusKM {
 		errs = append(errs, fmt.Errorf("MATCH_RADIUS_EXPANDED_KM (%v) must be >= MATCH_RADIUS_KM (%v)", matchRadiusExpandedKM, matchRadiusKM))
 	}
@@ -229,6 +271,12 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		OfferReaperInterval:    offerReaperInterval,
 		MaxInflightMatches:     maxInflightMatches,
 		IdempotencyTTL:         idempotencyTTL,
+		WSSendBuffer:           wsSendBuffer,
+		WSPingInterval:         wsPingInterval,
+		WSPongTimeout:          wsPongTimeout,
+		WSTicketTTL:            wsTicketTTL,
+		OutboxBatch:            outboxBatch,
+		OutboxPollInterval:     outboxPollInterval,
 	}, nil
 }
 

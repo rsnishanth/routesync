@@ -21,6 +21,8 @@ type RouterDeps struct {
 	Drivers            DriverStore
 	Riders             RiderStore
 	Trips              TripService
+	WSTickets          WSTicketStore
+	WSHub              WSHubServer
 	LocationIngestor   LocationIngestor
 	AvailSync          AvailabilitySyncer
 	RateLimiter        *DriverRateLimiter
@@ -47,11 +49,24 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	r.GET("/healthz", h.healthz)
 	r.GET("/readyz", h.readyz)
 
-	hasV1 := deps.Drivers != nil || deps.Riders != nil || deps.Trips != nil || deps.LocationIngestor != nil
+	var wsh *wsHandler
+	if deps.WSTickets != nil && deps.WSHub != nil {
+		wsh = &wsHandler{
+			logger:  deps.Logger,
+			tickets: deps.WSTickets,
+			hub:     deps.WSHub,
+		}
+		r.GET("/v1/ws", wsh.connect)
+	}
+
+	hasV1 := deps.Drivers != nil || deps.Riders != nil || deps.Trips != nil || deps.LocationIngestor != nil || wsh != nil
 	if deps.Verifier != nil && hasV1 {
 		v1 := r.Group("/v1")
 		v1.Use(authMiddleware(deps.Verifier))
 		{
+			if wsh != nil {
+				v1.POST("/ws/ticket", requireRoles(auth.RoleRider, auth.RoleDriver), wsh.issueTicket)
+			}
 			if deps.Drivers != nil {
 				dh := &driverHandler{
 					logger:    deps.Logger,

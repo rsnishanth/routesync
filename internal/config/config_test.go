@@ -96,6 +96,24 @@ func TestLoadFrom_Defaults(t *testing.T) {
 	if cfg.IdempotencyTTL != 24*time.Hour {
 		t.Errorf("expected IdempotencyTTL 24h, got %s", cfg.IdempotencyTTL)
 	}
+	if cfg.WSSendBuffer != 64 {
+		t.Errorf("expected WSSendBuffer 64, got %d", cfg.WSSendBuffer)
+	}
+	if cfg.WSPingInterval != 20*time.Second {
+		t.Errorf("expected WSPingInterval 20s, got %s", cfg.WSPingInterval)
+	}
+	if cfg.WSPongTimeout != 30*time.Second {
+		t.Errorf("expected WSPongTimeout 30s, got %s", cfg.WSPongTimeout)
+	}
+	if cfg.WSTicketTTL != 30*time.Second {
+		t.Errorf("expected WSTicketTTL 30s, got %s", cfg.WSTicketTTL)
+	}
+	if cfg.OutboxBatch != 100 {
+		t.Errorf("expected OutboxBatch 100, got %d", cfg.OutboxBatch)
+	}
+	if cfg.OutboxPollInterval != 200*time.Millisecond {
+		t.Errorf("expected OutboxPollInterval 200ms, got %s", cfg.OutboxPollInterval)
+	}
 }
 
 func TestLoadFrom_CustomValues(t *testing.T) {
@@ -120,6 +138,12 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	env["OFFER_REAPER_INTERVAL"] = "2s"
 	env["MAX_INFLIGHT_MATCHES"] = "50"
 	env["IDEMPOTENCY_TTL"] = "12h"
+	env["WS_SEND_BUFFER"] = "128"
+	env["WS_PING_INTERVAL"] = "15s"
+	env["WS_PONG_TIMEOUT"] = "25s"
+	env["WS_TICKET_TTL"] = "45s"
+	env["OUTBOX_BATCH"] = "50"
+	env["OUTBOX_POLL_INTERVAL"] = "100ms"
 
 	cfg, err := config.LoadFrom(mapLookup(env))
 	if err != nil {
@@ -185,6 +209,24 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	}
 	if cfg.IdempotencyTTL != 12*time.Hour {
 		t.Errorf("expected IdempotencyTTL 12h, got %s", cfg.IdempotencyTTL)
+	}
+	if cfg.WSSendBuffer != 128 {
+		t.Errorf("expected WSSendBuffer 128, got %d", cfg.WSSendBuffer)
+	}
+	if cfg.WSPingInterval != 15*time.Second {
+		t.Errorf("expected WSPingInterval 15s, got %s", cfg.WSPingInterval)
+	}
+	if cfg.WSPongTimeout != 25*time.Second {
+		t.Errorf("expected WSPongTimeout 25s, got %s", cfg.WSPongTimeout)
+	}
+	if cfg.WSTicketTTL != 45*time.Second {
+		t.Errorf("expected WSTicketTTL 45s, got %s", cfg.WSTicketTTL)
+	}
+	if cfg.OutboxBatch != 50 {
+		t.Errorf("expected OutboxBatch 50, got %d", cfg.OutboxBatch)
+	}
+	if cfg.OutboxPollInterval != 100*time.Millisecond {
+		t.Errorf("expected OutboxPollInterval 100ms, got %s", cfg.OutboxPollInterval)
 	}
 }
 
@@ -270,6 +312,12 @@ func TestLoadFrom_InvalidValues(t *testing.T) {
 		{name: "invalid OFFER_REAPER_INTERVAL", key: "OFFER_REAPER_INTERVAL", value: "-1s", wantContain: "OFFER_REAPER_INTERVAL"},
 		{name: "invalid MAX_INFLIGHT_MATCHES", key: "MAX_INFLIGHT_MATCHES", value: "0", wantContain: "MAX_INFLIGHT_MATCHES"},
 		{name: "invalid IDEMPOTENCY_TTL", key: "IDEMPOTENCY_TTL", value: "0h", wantContain: "IDEMPOTENCY_TTL"},
+		{name: "invalid WS_SEND_BUFFER", key: "WS_SEND_BUFFER", value: "0", wantContain: "WS_SEND_BUFFER"},
+		{name: "invalid WS_PING_INTERVAL", key: "WS_PING_INTERVAL", value: "bad", wantContain: "WS_PING_INTERVAL"},
+		{name: "invalid WS_PONG_TIMEOUT", key: "WS_PONG_TIMEOUT", value: "0s", wantContain: "WS_PONG_TIMEOUT"},
+		{name: "invalid WS_TICKET_TTL", key: "WS_TICKET_TTL", value: "-5s", wantContain: "WS_TICKET_TTL"},
+		{name: "invalid OUTBOX_BATCH", key: "OUTBOX_BATCH", value: "0", wantContain: "OUTBOX_BATCH"},
+		{name: "invalid OUTBOX_POLL_INTERVAL", key: "OUTBOX_POLL_INTERVAL", value: "bad", wantContain: "OUTBOX_POLL_INTERVAL"},
 		{name: "invalid LOG_LEVEL", key: "LOG_LEVEL", value: "verbose", wantContain: "LOG_LEVEL"},
 	}
 

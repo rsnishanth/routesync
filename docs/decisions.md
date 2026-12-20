@@ -516,3 +516,56 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 - **Consequences:**
   - **+** Hard cap on concurrent match execution; zero silent drops of accepted assignments.
   - **−** Callers must retry `503` responses safely using the same `Idempotency-Key`.
+
+---
+
+## ADR-035: Single-Use WebSocket Tickets (`GETDEL ws:ticket:<ticket>`)
+
+- **Status:** Accepted (Phase 5; refines `ADR-017`)
+- **Context:** Browser/mobile WebSocket handshakes cannot easily attach custom `Authorization` headers, and putting bearer tokens in query strings exposes them to logs.
+- **Decision:** Issue CSPRNG tickets via `POST /v1/ws/ticket` (`rider` or `driver` only; `admin` gets `403 FORBIDDEN`), stored in Redis at `ws:ticket:<ticket>` as `{"role":"rider|driver","user_id":"<uuid>"}` with TTL `WS_TICKET_TTL=30s`. `GET /v1/ws?ticket=<t>` consumes the ticket atomically via `GETDEL`. Missing, expired, or reused tickets return `401 UNAUTHORIZED` before upgrade. Tickets are never logged.
+- **Alternatives Considered:**
+  - *Passing the 15-minute HMAC token in query params:* Rejected; exposes long-lived credentials in URLs/logs.
+- **Consequences:**
+  - **+** Single atomic command prevents replay and impersonation.
+  - **−** Reconnects require one REST call to mint a new ticket.
+
+---
+
+## ADR-036: Hub Backpressure Policy (Close Slow Client with `1013`)
+
+- **Status:** Accepted (Phase 5; simplifies `ADR-007` for Phase 5)
+- **Context:** Without bounded send queues, one slow TCP reader can exhaust memory or stall the outbox dispatcher for all other users.
+- **Decision:** Give every WebSocket connection a buffered outbound channel of `WS_SEND_BUFFER=64` drained by a single writer goroutine. Enqueues are non-blocking; if a client's buffer is full, immediately close that connection with close code `1013` (*Try Again Later*) so the dispatcher never blocks. The client reconnects with a fresh ticket and resyncs via REST.
+- **Alternatives Considered:**
+  - *Blocking sends inside the dispatcher:* Rejected; lets a single slow socket stall delivery for all users.
+  - *Priority ephemeral drop-at-32 policy:* Deferred because live `trip.driver_location` push is not in Phase 5.
+- **Consequences:**
+  - **+** Bounded per-client memory and non-blocking fan-out.
+  - **−** Slow clients must reconnect and resync state via REST.
+
+---
+
+## ADR-037: At-Least-Once Outbox Dispatcher with Option C Marking
+
+- **Status:** Accepted (Phase 5; refines `ADR-006`)
+- **Context:** Requiring `dispatched_at` to stay `NULL` whenever any recipient is offline causes permanently offline rows (e.g., closed apps or `NO_DRIVER_FOUND` events) to head-of-line block the `LIMIT 100` outbox batch indefinitely.
+- **Decision:** Poll `trip_events WHERE dispatched_at IS NULL ORDER BY created_at ASC, id ASC LIMIT OUTBOX_BATCH` (`100`) every `OUTBOX_POLL_INTERVAL=200ms` (a post-commit nudge channel may be added later as an optimization). Push non-blockingly to every live recipient's hub connection, then run conditional `UPDATE trip_events SET dispatched_at = NOW() WHERE id = $1 AND dispatched_at IS NULL` when all live recipients were enqueued or when no recipient is live (Option C). If enqueue fails for a live recipient, close that connection with `1013` so it resyncs on reconnect.
+- **Alternatives Considered:**
+  - *Leaving offline events undispatched forever:* Rejected due to head-of-line blocking and incompatibility with Invariant 5 (`undispatched = 0`).
+- **Consequences:**
+  - **+** Outbox drains deterministically without stalling on offline users.
+  - **+** Connected clients receive at-least-once delivery and dedupe on `(trip_id, trip_version)`.
+
+---
+
+## ADR-038: Offline Resync via REST (No WebSocket Replay in v1)
+
+- **Status:** Accepted (Phase 5)
+- **Context:** Replaying missed event streams over WebSocket adds server-side cursor tracking and buffering complexity when clients already have authoritative REST read endpoints.
+- **Decision:** Do not replay missed WebSocket events on reconnect in v1. After reconnecting with a fresh ticket, clients call `GET /v1/trips/active` or `GET /v1/trips/:id` to obtain authoritative state from PostgreSQL.
+- **Alternatives Considered:**
+  - *Last-Event-ID replay buffer in Redis/Go:* Rejected for v1 simplicity.
+- **Consequences:**
+  - **+** Stateless reconnect semantics anchored to PostgreSQL truth.
+  - **−** Reconnecting clients make one REST call to resync.

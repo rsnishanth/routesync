@@ -783,46 +783,43 @@ RETURNING *;
 - **Registry:** `Hub` tracks connected sockets keyed by `UserKey{Role: rider|driver, ID: uuid}` → `map[connID]*Client` (max 2–3 sockets per user; evict oldest on overflow).
 - **Safe unregister:** On disconnect, delete *only* the entry matching `connID` so a dying socket cannot delete a freshly reconnected socket for the same user.
 - **Footprint:** 2 goroutines/socket (reader + writer). At **500 concurrent connections**, ~1,000 goroutines and ~10–15 MB RAM.
-- **Delivery guarantee:** At-least-once push via the `trip_events` outbox dispatcher. Every frame carries monotonic `trip_version` and global `event_id` for client deduplication.
+- **Delivery guarantee:** At-least-once push via the `trip_events` outbox dispatcher (Option C: polled every `OUTBOX_POLL_INTERVAL=200ms` in batches of `OUTBOX_BATCH=100`; nudge channel noted as a possible later optimization). Clients deduplicate on `(trip_id, trip_version)`.
+- **Offline resync (no WebSocket replay in v1):** Events for offline recipients are marked dispatched (Option C) so offline rows never head-of-line block live users. On reconnect, clients call `GET /v1/trips/active` or `GET /v1/trips/:id` to resync authoritative state.
+- **Recipient resolution:** The dispatcher `JOIN`s `trip_events` with `trips` on `trip_id`. For `decline`, `timeout`, and `cancel` events where `trips.driver_id` may be cleared, it falls back to `payload.declined_driver_id`, `payload.timed_out_driver_id`, or `payload.released_driver_id`. Admin WebSockets are not supported in v1.
 
-### 7.3 Message Schema
+### 7.3 Message Schema (Phase 5 — `trip.event`)
 
 ```json
 {
-  "type": "trip.state_changed",
-  "event_id": 48219,
+  "type": "trip.event",
   "trip_id": "9f1c2e7a-...",
   "trip_version": 3,
-  "ts": "2026-12-20T04:01:12.441Z",
-  "payload": {
-    "from_status": "MATCHED",
-    "to_status": "ACCEPTED",
-    "driver_id": "3c7b9a10-...",
-    "offer_expires_at": null
-  }
+  "status": "ACCEPTED",
+  "occurred_at": "2026-12-20T04:01:12.441Z",
+  "driver_id": "3c7b9a10-..."
 }
 ```
 
-| Direction | `type` | Priority | Description |
-| :--- | :--- | :--- | :--- |
-| Server → Client | `trip.state_changed` | **Critical** | Authoritative transition (`MATCHED` offer, `ACCEPTED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`). |
-| Server → Client | `trip.driver_location` | **Ephemeral** | Driver coordinates pushed to rider (throttled ≤ 1 Hz). |
-| Server → Client | `trip.driver_stale` | **Normal** | Warning when assigned driver's heartbeat exceeds 15 s during an active trip. |
-| Server → Client | `system.degraded` | **Normal** | Backend dependency (Redis/PG) temporarily degraded. |
-| Client → Server | `location.update` | **Ephemeral** | Optional driver location uplink (not required for v1 targets). |
+**Per-role fields (strictly scoped):**
+- **Rider receives:** `type`, `trip_id`, `trip_version`, `status`, `occurred_at`, plus `driver_id` (when assigned), `pickup_distance_m`, `offer_expires_at` (when `MATCHED`), `cancel_reason` (when `CANCELLED`). Never pickup/dropoff coordinates, `excluded_driver_ids`, `idempotency_key`, or `match_attempts`.
+- **Driver receives:** `type`, `trip_id`, `trip_version`, `status`, `occurred_at`, plus `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `pickup_distance_m`, `offer_expires_at` (when `MATCHED`). Never `rider_id`, `excluded_driver_ids`, `idempotency_key`, or `cancel_reason`.
+
+| Direction | `type` | Description |
+| :--- | :--- | :--- |
+| Server → Client | `trip.event` | Authoritative transition (`MATCHED`, `ACCEPTED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`, `NO_DRIVER_FOUND`, `REQUESTED`). |
+
+*(Live `trip.driver_location` push, Redis Pub/Sub, multi-instance fan-out, admin WebSockets, and WebSocket replay are not in Phase 5.)*
 
 ### 7.4 Backpressure Handling
 
-- Each `*Client` owns a dedicated writer goroutine draining a bounded channel `send chan outboundMsg` (capacity **64**).
-- **Write deadline:** **5 seconds** per frame.
-- **Priority drop policy:**
-  - **`Ephemeral` (`trip.driver_location`):** Drop immediately if buffer ≥ 32 (50% full); increment `routesync_ws_dropped_ephemeral_total`.
-  - **`Critical` (`trip.state_changed`):** Evict queued ephemeral frames first; if still full, close socket with `1013` (*Try Again Later*) and increment `routesync_ws_slow_client_disconnects_total`. Client reconnects with a new ticket and syncs via `GET /v1/trips/active`.
+- Each `*Client` owns a dedicated writer goroutine draining a bounded channel `send chan []byte` (capacity **`WS_SEND_BUFFER=64`**).
+- **Non-blocking enqueue:** If the outbound buffer is full when pushing a `trip.event`, close that connection with close code **`1013` (*Try Again Later*)** immediately. Never block the outbox dispatcher.
+- **Outbox Option C rule:** Mark `trip_events.dispatched_at = NOW()` (`WHERE id = $1 AND dispatched_at IS NULL`) when all live recipients were enqueued or when no recipient is live. A failed enqueue closes the slow socket with `1013` so the client resyncs on reconnect.
 
 ### 7.5 Heartbeats & Reconnection
 
-- **Server Ping:** Every **25 seconds**.
-- **Read deadline:** **60 seconds**, refreshed on every `Pong` or client message.
+- **Server Ping:** Every **`WS_PING_INTERVAL=20s`**.
+- **Pong Timeout:** **`WS_PONG_TIMEOUT=30s`** — connections failing to answer pings within `WS_PONG_TIMEOUT` are closed.
 - **Graceful shutdown:** Server sends close frame `1001 Going Away` to every client before exit (Section 16).
 - **Client reconnect:** Exponential backoff with full jitter (`0.5 s → 1 s → 2 s → 4 s → max 30 s`), requesting a fresh WS ticket and syncing authoritative state via `GET /v1/trips/active`.
 
@@ -1127,6 +1124,8 @@ Tokens carry `role` ∈ {`rider`, `driver`, `admin`} and `sub` (subject identifi
 | `POST` | `/v1/trips/:id/decline` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
 | `POST` | `/v1/trips/:id/start` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `500 INTERNAL_ERROR` |
 | `POST` | `/v1/trips/:id/complete` | assigned `driver` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `POST` | `/v1/ws/ticket` | `rider`, `driver` (`admin` → `403`) | `200 OK` (`{"ticket":"...","expires_in_s":30}`) | `401 UNAUTHORIZED`, `403 FORBIDDEN`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `GET` | `/v1/ws?ticket=<t>` | Single-use ticket holder | `101 Switching Protocols` | `401 UNAUTHORIZED`, `503 REDIS_UNAVAILABLE` |
 | `POST` | `/v1/trips/:id/cancel` | owning `rider` | `200 OK` | `400 INVALID_TRIP_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 TRIP_NOT_FOUND`, `409 INVALID_TRIP_STATE`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
 
 ### 18.3 Canonical Error Codes

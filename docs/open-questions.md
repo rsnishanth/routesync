@@ -197,3 +197,35 @@ All items below are **RESOLVED** for Phase 4 and beyond (superseding earlier pla
 
 ### P4-9: No Schema Migration Required — **RESOLVED**
 - **Decision:** `migrations/000001_init_schema.up.sql` already contains every table, column, constraint, and index required for Phase 4. No migration is added or edited.
+
+---
+
+## Addendum: Phase 5 defaults
+
+All items below are **RESOLVED** for Phase 5 and beyond (superseding earlier placeholder values in `architecture.md` §7 and `ADR-006`/`ADR-007` where noted).
+
+### P5-1: Single-Use WebSocket Ticket — **RESOLVED**
+- **Decision:** `POST /v1/ws/ticket` (`rider` or `driver` only; `admin` returns `403 FORBIDDEN`) generates a CSPRNG ticket, stores Redis key `ws:ticket:<ticket>` with value `{"role":"rider|driver","user_id":"<uuid>"}` and TTL `WS_TICKET_TTL=30s`. `GET /v1/ws?ticket=<t>` redeems atomically via `GETDEL ws:ticket:<ticket>`. Missing, expired, or reused tickets return `401 UNAUTHORIZED` before upgrade. Ticket values and tokens are never logged.
+- **Rationale:** Avoids putting long-lived bearer tokens in query strings and prevents replay attacks with a single atomic Redis command.
+
+### P5-2: Envelope & Per-Role Event Fields — **RESOLVED**
+- **Decision:** Envelope is `{"type":"trip.event","trip_id","trip_version","status","occurred_at"}` plus role-filtered fields (replacing `trip.state_changed`):
+  - **Rider receives:** `driver_id` (when assigned), `pickup_distance_m`, `offer_expires_at` (when `MATCHED`), `cancel_reason` (when `CANCELLED`). Never pickup/dropoff coordinates, `excluded_driver_ids`, `idempotency_key`, or `match_attempts`.
+  - **Driver receives:** `pickup_lat`, `pickup_lng`, `dropoff_lat`, `dropoff_lng`, `pickup_distance_m`, `offer_expires_at` (when `MATCHED`). Never `rider_id`, `excluded_driver_ids`, `idempotency_key`, or `cancel_reason`.
+  - **Admin:** no WebSocket in v1.
+- **Rationale:** Minimizes data exposure per role while delivering every field needed to render the rider and driver views.
+
+### P5-3: Recipient Resolution & Payload Fallbacks — **RESOLVED**
+- **Decision:** The outbox dispatcher `JOIN`s `trip_events` with `trips` on `trip_id`. Each event is routed strictly to the trip's rider and assigned driver. For `decline`, `timeout`, and `cancel` events where `trips.driver_id` may be cleared, the dispatcher falls back to `payload.declined_driver_id`, `payload.timed_out_driver_id`, or `payload.released_driver_id`.
+- **Rationale:** Keeps `trip_events` unchanged (no schema migration) while ensuring previously assigned drivers still receive their decline/timeout/cancel transition notification.
+
+### P5-4: Hub, Backpressure & Heartbeats — **RESOLVED**
+- **Decision:** Use `github.com/coder/websocket`. Single-instance in-process `Hub` mapping `UserKey{Role, ID}` → connections (`sync.RWMutex`, safe `connID` unregister). Each connection has a bounded outbound channel (`WS_SEND_BUFFER=64`) and a dedicated writer goroutine. When a buffer is full, close that connection with code **`1013` (Try Again Later)** without blocking the dispatcher (replacing the prior drop-at-32 rule for `trip.driver_location`, which is out of scope for Phase 5). Server sends pings every `WS_PING_INTERVAL=20s` and closes connections missing a pong for `WS_PONG_TIMEOUT=30s`.
+- **Rationale:** Isolates slow or dead sockets cleanly with bounded memory and keeps the outbox dispatcher non-blocking.
+
+### P5-5: Outbox Dispatcher & Option C Marking — **RESOLVED**
+- **Decision:** Poll `trip_events WHERE dispatched_at IS NULL ORDER BY created_at ASC, id ASC LIMIT OUTBOX_BATCH` (`OUTBOX_BATCH=100`) every `OUTBOX_POLL_INTERVAL=200ms` (nudge channel noted as a future optimization). For each event, push non-blockingly to every live recipient, then mark `dispatched_at` via conditional `UPDATE trip_events SET dispatched_at = NOW() WHERE id = $1 AND dispatched_at IS NULL`. Mark dispatched when all live recipients were enqueued or when no recipient is live (Option C). A failed enqueue closes that slow socket with `1013`, leaving the client to resync on reconnect. Offline recipients are not replayed over WebSocket; they resync via `GET /v1/trips/active` or `GET /v1/trips/:id`.
+- **Rationale:** Prevents permanently offline events from head-of-line blocking the outbox for live users and keeps Invariant 5 (`undispatched = 0`) achievable while preserving at-least-once delivery for connected clients.
+
+### P5-6: Graceful Shutdown & Out-of-Scope Items — **RESOLVED**
+- **Decision:** On `SIGTERM`/`SIGINT`, send close frame `1001 Going Away` to all sockets and drain background workers (outbox dispatcher, reconciler, reaper, cleanup, eviction) within `SHUTDOWN_TIMEOUT`. Deferred/out of scope in Phase 5: live `trip.driver_location` push, Redis Pub/Sub, multi-instance fan-out, admin WebSocket, WS replay, and Prometheus metrics registration.

@@ -1,0 +1,352 @@
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/ws"
+)
+
+const (
+	defaultBatchSize    = 100
+	defaultPollInterval = 200 * time.Millisecond
+	defaultTickTimeout  = 5 * time.Second
+)
+
+// EventRow represents a trip_events row joined with its owning trips metadata.
+type EventRow struct {
+	ID              int64
+	TripID          uuid.UUID
+	TripVersion     int32
+	ToStatus        string
+	CreatedAt       time.Time
+	Payload         json.RawMessage
+	RiderID         uuid.UUID
+	TripDriverID    *uuid.UUID
+	PickupLat       float64
+	PickupLng       float64
+	DropoffLat      *float64
+	DropoffLng      *float64
+	PickupDistanceM *int
+	OfferExpiresAt  *time.Time
+	CancelReason    *string
+}
+
+// RiderEvent is the role-scoped JSON payload delivered to riders.
+// Never contains pickup/dropoff coordinates, excluded_driver_ids, idempotency_key, or match_attempts.
+type RiderEvent struct {
+	Type            string     `json:"type"`
+	TripID          uuid.UUID  `json:"trip_id"`
+	TripVersion     int32      `json:"trip_version"`
+	Status          string     `json:"status"`
+	OccurredAt      time.Time  `json:"occurred_at"`
+	DriverID        *uuid.UUID `json:"driver_id,omitempty"`
+	PickupDistanceM *int       `json:"pickup_distance_m,omitempty"`
+	OfferExpiresAt  *time.Time `json:"offer_expires_at,omitempty"`
+	CancelReason    *string    `json:"cancel_reason,omitempty"`
+}
+
+// DriverEvent is the role-scoped JSON payload delivered to drivers.
+// Never contains rider_id, excluded_driver_ids, idempotency_key, or cancel_reason.
+type DriverEvent struct {
+	Type            string     `json:"type"`
+	TripID          uuid.UUID  `json:"trip_id"`
+	TripVersion     int32      `json:"trip_version"`
+	Status          string     `json:"status"`
+	OccurredAt      time.Time  `json:"occurred_at"`
+	PickupLat       float64    `json:"pickup_lat"`
+	PickupLng       float64    `json:"pickup_lng"`
+	DropoffLat      *float64   `json:"dropoff_lat,omitempty"`
+	DropoffLng      *float64   `json:"dropoff_lng,omitempty"`
+	PickupDistanceM *int       `json:"pickup_distance_m,omitempty"`
+	OfferExpiresAt  *time.Time `json:"offer_expires_at,omitempty"`
+}
+
+// HubSender abstracts non-blocking WebSocket delivery for the dispatcher and tests.
+type HubSender interface {
+	Send(key ws.UserKey, payload []byte) (hasLive bool, allEnqueued bool)
+}
+
+// Store abstracts PostgreSQL access for the outbox dispatcher.
+type Store interface {
+	ListUndispatched(ctx context.Context, limit int) ([]EventRow, error)
+	MarkDispatched(ctx context.Context, eventID int64) (bool, error)
+}
+
+// PostgresStore reads and marks trip_events in PostgreSQL with parameterized SQL and bounded timeouts.
+type PostgresStore struct {
+	pool    *pgxpool.Pool
+	timeout time.Duration
+}
+
+// NewPostgresStore constructs a PostgresStore.
+func NewPostgresStore(pool *pgxpool.Pool, queryTimeout time.Duration) *PostgresStore {
+	if queryTimeout <= 0 {
+		queryTimeout = 500 * time.Millisecond
+	}
+	return &PostgresStore{
+		pool:    pool,
+		timeout: queryTimeout,
+	}
+}
+
+// ListUndispatched returns up to limit undispatched trip_events joined with trips metadata,
+// ordered by created_at ASC, id ASC.
+func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]EventRow, error) {
+	if limit <= 0 {
+		limit = defaultBatchSize
+	}
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		SELECT e.id, e.trip_id, e.trip_version, e.to_status, e.created_at, e.payload,
+		       t.rider_id, t.driver_id, t.pickup_lat, t.pickup_lon, t.dropoff_lat, t.dropoff_lon,
+		       t.pickup_distance_m, t.offer_expires_at, t.cancel_reason
+		FROM trip_events e
+		JOIN trips t ON t.id = e.trip_id
+		WHERE e.dispatched_at IS NULL
+		ORDER BY e.created_at ASC, e.id ASC
+		LIMIT $1
+	`
+	rows, err := s.pool.Query(qctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list undispatched trip_events: %w", err)
+	}
+	defer rows.Close()
+
+	var out []EventRow
+	for rows.Next() {
+		var r EventRow
+		if err := rows.Scan(
+			&r.ID,
+			&r.TripID,
+			&r.TripVersion,
+			&r.ToStatus,
+			&r.CreatedAt,
+			&r.Payload,
+			&r.RiderID,
+			&r.TripDriverID,
+			&r.PickupLat,
+			&r.PickupLng,
+			&r.DropoffLat,
+			&r.DropoffLng,
+			&r.PickupDistanceM,
+			&r.OfferExpiresAt,
+			&r.CancelReason,
+		); err != nil {
+			return nil, fmt.Errorf("scan undispatched trip_event: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate undispatched trip_events: %w", err)
+	}
+	return out, nil
+}
+
+// MarkDispatched sets dispatched_at = NOW() only if the event has not already been dispatched.
+func (s *PostgresStore) MarkDispatched(ctx context.Context, eventID int64) (bool, error) {
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		UPDATE trip_events
+		SET dispatched_at = NOW()
+		WHERE id = $1
+		  AND dispatched_at IS NULL
+	`
+	tag, err := s.pool.Exec(qctx, query, eventID)
+	if err != nil {
+		return false, fmt.Errorf("mark trip_event %d dispatched: %w", eventID, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// Dispatcher polls undispatched trip_events and pushes role-scoped frames to the Hub.
+type Dispatcher struct {
+	store        Store
+	hub          HubSender
+	logger       *slog.Logger
+	batchSize    int
+	pollInterval time.Duration
+}
+
+// NewDispatcher constructs an outbox Dispatcher.
+func NewDispatcher(store Store, hub HubSender, logger *slog.Logger, batchSize int, pollInterval time.Duration) *Dispatcher {
+	if batchSize <= 0 {
+		batchSize = defaultBatchSize
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultPollInterval
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Dispatcher{
+		store:        store,
+		hub:          hub,
+		logger:       logger,
+		batchSize:    batchSize,
+		pollInterval: pollInterval,
+	}
+}
+
+// Run polls every pollInterval until ctx is cancelled.
+func (d *Dispatcher) Run(ctx context.Context) {
+	ticker := time.NewTicker(d.pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tickCtx, cancel := context.WithTimeout(ctx, defaultTickTimeout)
+			marked, err := d.DispatchOnce(tickCtx)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				d.logger.Warn("outbox dispatch tick failed", "error", err)
+				continue
+			}
+			if marked > 0 {
+				d.logger.Debug("outbox dispatch tick completed", "marked", marked)
+			}
+		}
+	}
+}
+
+// DispatchOnce reads one batch of undispatched trip_events, delivers to live recipients,
+// and marks dispatched_at under Option C (when all live recipients were enqueued or none are live).
+func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
+	events, err := d.store.ListUndispatched(ctx, d.batchSize)
+	if err != nil {
+		return 0, err
+	}
+
+	marked := 0
+	for _, ev := range events {
+		driverID := ResolveDriverRecipient(ev)
+
+		riderPayload, err := json.Marshal(buildRiderEvent(ev, driverID))
+		if err != nil {
+			d.logger.Error("marshal rider trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
+			continue
+		}
+
+		riderLive, riderOK := d.hub.Send(ws.UserKey{Role: auth.RoleRider, ID: ev.RiderID}, riderPayload)
+
+		driverLive, driverOK := false, true
+		if driverID != nil {
+			driverPayload, err := json.Marshal(buildDriverEvent(ev))
+			if err != nil {
+				d.logger.Error("marshal driver trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
+				continue
+			}
+			driverLive, driverOK = d.hub.Send(ws.UserKey{Role: auth.RoleDriver, ID: *driverID}, driverPayload)
+		}
+
+		// Option C: mark dispatched when all live recipients were enqueued, or when no recipient is live.
+		// If a live recipient failed enqueue (buffer full -> socket closed with 1013), leave undispatched
+		// for this tick so the next tick sees the closed socket removed and marks it without blocking.
+		shouldMark := (!riderLive && !driverLive) || ((!riderLive || riderOK) && (!driverLive || driverOK))
+		if !shouldMark {
+			continue
+		}
+
+		ok, err := d.store.MarkDispatched(ctx, ev.ID)
+		if err != nil {
+			d.logger.Warn("mark trip_event dispatched failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
+			continue
+		}
+		if ok {
+			marked++
+		}
+	}
+
+	return marked, nil
+}
+
+// ResolveDriverRecipient returns the driver UUID that should receive ev.
+// For decline, timeout, and cancel events where trips.driver_id may be cleared (or reassigned),
+// it falls back to payload.declined_driver_id, payload.timed_out_driver_id, or payload.released_driver_id.
+func ResolveDriverRecipient(ev EventRow) *uuid.UUID {
+	var p struct {
+		DriverID         *string `json:"driver_id"`
+		DeclinedDriverID *string `json:"declined_driver_id"`
+		TimedOutDriverID *string `json:"timed_out_driver_id"`
+		ReleasedDriverID *string `json:"released_driver_id"`
+	}
+	if len(ev.Payload) > 0 {
+		_ = json.Unmarshal(ev.Payload, &p)
+	}
+
+	for _, candidate := range []*string{p.DeclinedDriverID, p.TimedOutDriverID, p.ReleasedDriverID} {
+		if id := parseUUIDPtr(candidate); id != nil {
+			return id
+		}
+	}
+	if id := parseUUIDPtr(p.DriverID); id != nil {
+		return id
+	}
+	return ev.TripDriverID
+}
+
+func parseUUIDPtr(s *string) *uuid.UUID {
+	if s == nil || *s == "" {
+		return nil
+	}
+	id, err := uuid.Parse(*s)
+	if err != nil || id == uuid.Nil {
+		return nil
+	}
+	return &id
+}
+
+func buildRiderEvent(ev EventRow, driverID *uuid.UUID) RiderEvent {
+	out := RiderEvent{
+		Type:            "trip.event",
+		TripID:          ev.TripID,
+		TripVersion:     ev.TripVersion,
+		Status:          ev.ToStatus,
+		OccurredAt:      ev.CreatedAt.UTC(),
+		DriverID:        driverID,
+		PickupDistanceM: ev.PickupDistanceM,
+	}
+	if ev.ToStatus == "MATCHED" {
+		out.OfferExpiresAt = ev.OfferExpiresAt
+	}
+	if ev.ToStatus == "CANCELLED" {
+		out.CancelReason = ev.CancelReason
+	}
+	return out
+}
+
+func buildDriverEvent(ev EventRow) DriverEvent {
+	out := DriverEvent{
+		Type:            "trip.event",
+		TripID:          ev.TripID,
+		TripVersion:     ev.TripVersion,
+		Status:          ev.ToStatus,
+		OccurredAt:      ev.CreatedAt.UTC(),
+		PickupLat:       ev.PickupLat,
+		PickupLng:       ev.PickupLng,
+		DropoffLat:      ev.DropoffLat,
+		DropoffLng:      ev.DropoffLng,
+		PickupDistanceM: ev.PickupDistanceM,
+	}
+	if ev.ToStatus == "MATCHED" {
+		out.OfferExpiresAt = ev.OfferExpiresAt
+	}
+	return out
+}
