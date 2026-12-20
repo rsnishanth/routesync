@@ -1,84 +1,76 @@
 # RouteSync
 
-RouteSync is a real-time ride-matching service in Go and Gin, backed by Redis and PostgreSQL.
+A real-time ride-matching service in Go. Redis serves the live geo index and suggests candidate drivers. PostgreSQL makes the assignment decision inside a single transaction, so a driver can never hold two active trips. Trip events reach riders and drivers over WebSocket through a transactional outbox.
 
-## Status
+## Architecture
 
-| Phase | Scope | State |
-| :--- | :--- | :--- |
-| 1 | Skeleton, config, health endpoints | Done |
-| 2 | Schema, migrations, driver registry, auth verification | Done |
-| 3 | Location ingestion, Redis geo index, reconciler, rate limiting | Done |
-| 4 | Riders, matching, offer lifecycle, reaper | Done |
-| 5 | WebSocket hub, single-use tickets, outbox dispatcher | Done |
-| 6 | Metrics, container, load and chaos benchmarks | In progress; benchmark results not yet recorded |
+- **Location ingest:** `PUT /v1/drivers/location` takes batches of up to 50 points. A Lua script checks the Redis epoch, drops out-of-order timestamps per driver, skips drivers who are not available or are on a trip, and updates `drivers:geo` and `drivers:seen`.
+- **Matching:** `POST /v1/trips` runs `GEOSEARCH` at 5 km, then 10 km, and claims one candidate in a single SQL statement with `FOR UPDATE SKIP LOCKED`.
+- **Double-booking guard:** partial unique indexes `uq_trips_active_driver` and `uq_trips_active_rider`, plus conditional `UPDATE ... WHERE` for every state change.
+- **Offers:** a driver has 30 s to accept. A decline or timeout moves the trip to the next candidate. A reaper goroutine enforces expiry in SQL.
+- **Events:** each trip change writes a `trip_events` row in the same transaction. A dispatcher pushes unsent events to WebSocket clients and marks them dispatched (at-least-once).
+- **Failure handling:** if Redis is down, the epoch changes, or the Postgres pool is saturated, the service returns 503 with a standard error body. Nothing is assigned silently.
+- **Epoch rebuild:** when `routesync:epoch` is missing or changed, the geo index is rebuilt from fresh pings, and ON_TRIP drivers are reloaded from Postgres.
 
-Phases 1 to 5 are committed. Phase 6 work is in the working tree and is not committed yet.
+## Stack
 
-## Architecture summary
-
-- Redis holds live driver positions and the geo index. It is advisory: it suggests candidates, it does not decide.
-- PostgreSQL is the source of truth for driver status and trips.
-- Assignment is one transaction with conditional updates and a partial unique index, so a driver cannot hold two active trips.
-- Trip events are written to a transactional outbox and dispatched to WebSocket clients.
-
-## Tech stack
-
-Go, Gin, pgx, go-redis, coder/websocket, golang-migrate, Docker Compose.
-
-## Prerequisites
-
-- Go
-- Docker Desktop
-- Make, or the PowerShell script `scripts/dev.ps1`
+Go 1.27, Gin, pgx/v5, go-redis, coder/websocket, golang-migrate, Prometheus client_golang, Docker Compose.
 
 ## Quick start
 
-The Makefile and `scripts/dev.ps1` provide the same targets: `up`, `down`, `run`, `test`, `lint`, `tidy`, `migrate`.
+Requires Go, Docker Desktop, and Make (or `scripts/dev.ps1` on Windows).
 
-```
-make up        # start PostgreSQL and Redis via deploy/docker-compose.yml
-make migrate   # apply migrations (go run ./cmd/migrate up)
-make run       # go run ./cmd/routesync
-make test      # go test -v ./...
-make lint      # go vet and gofmt check
-```
+make up # PostgreSQL 16 and Redis 7 via Docker Compose
+make migrate # apply schema
+make run # start the service on :8080, metrics on :9090
+make test # unit tests
+make lint # go vet and gofmt check
 
-PowerShell equivalent: `./scripts/dev.ps1 up`, `./scripts/dev.ps1 migrate`, `./scripts/dev.ps1 run`, and so on.
+Required environment: `POSTGRES_DSN`, `REDIS_ADDR`, `AUTH_HMAC_SECRET` (at least 32 bytes). See `.env.example`. If ports 5432 or 6379 are in use, set `POSTGRES_PORT` and `REDIS_PORT`.
 
-`POSTGRES_DSN`, `REDIS_ADDR`, and `AUTH_HMAC_SECRET` (at least 32 bytes) are required to run the service and the migration tool.
+## API
 
-Integration tests are skipped unless `ROUTESYNC_TEST_POSTGRES_DSN` and `ROUTESYNC_TEST_REDIS_ADDR` are set.
-
-## Configuration
-
-Copy values from `.env.example`. If other containers already use ports 5432 and 6379, set `POSTGRES_PORT` and `REDIS_PORT` to non-default values and point `POSTGRES_DSN` and `REDIS_ADDR` at them.
-
-## API overview
-
-Routes in `internal/httpapi/router.go`. All `/v1` routes require a bearer token, except `GET /v1/ws`, which uses a single-use ticket.
-
-- Health: `GET /healthz`, `GET /readyz`
-- Drivers: `POST /v1/drivers`, `GET /v1/drivers/:id`, `PUT /v1/drivers/:id/availability`, `PUT /v1/drivers/location`
-- Riders: `POST /v1/riders`, `GET /v1/riders/:id`
-- Trips: `POST /v1/trips`, `GET /v1/trips/active`, `GET /v1/trips/:id`, `POST /v1/trips/:id/accept`, `POST /v1/trips/:id/decline`, `POST /v1/trips/:id/start`, `POST /v1/trips/:id/complete`, `POST /v1/trips/:id/cancel`
-- WebSocket: `POST /v1/ws/ticket`, `GET /v1/ws?ticket=<ticket>`
-
-## Design docs
-
-- [docs/architecture.md](docs/architecture.md)
-- [docs/decisions.md](docs/decisions.md)
-- [docs/open-questions.md](docs/open-questions.md)
+| Method | Path | Role |
+|---|---|---|
+| GET | `/healthz`, `/readyz` | public |
+| POST | `/v1/drivers` | admin |
+| GET | `/v1/drivers/:id` | admin, or the driver |
+| PUT | `/v1/drivers/:id/availability` | admin, or the driver |
+| PUT | `/v1/drivers/location` | driver |
+| POST | `/v1/riders` | admin |
+| GET | `/v1/riders/:id` | admin, or the rider |
+| POST | `/v1/trips` | rider (requires `Idempotency-Key`) |
+| GET | `/v1/trips/active`, `/v1/trips/:id` | rider or driver party to the trip, or admin |
+| POST | `/v1/trips/:id/{accept,decline,start,complete}` | driver |
+| POST | `/v1/trips/:id/cancel` | rider |
+| POST | `/v1/ws/ticket` | rider or driver |
+| GET | `/v1/ws?ticket=…` | single-use ticket |
 
 ## Benchmarks
 
-Results are pending. No benchmark numbers have been recorded yet.
+Run on a single development machine: Docker Desktop VM with 6 GB RAM, Docker Compose resource limits on RouteSync (2.0 CPU, 512 MB) and PostgreSQL and Redis, load generator on the host. Absolute latencies include the load generator sharing the machine.
 
-## Known limitations
+| Target | Load | Gate | Result | Double-booking rows |
+|---|---|---|---|---|
+| T1 Location ingest | 1,000 updates/s, 60 s | 0 × 5xx | TBD | TBD |
+| T2 Steady state | 150 match/s + 1,000 updates/s + 500 WS, 5 min | match p95 < 100 ms | TBD | TBD |
+| T3 Burst | 5,000 concurrent matches | 0 double-booking, 0 unhandled 500 | TBD | TBD |
+| T4 WS fan-out | 500 connections | 500/500 within 10 s | TBD | n/a |
+| T5 Redis outage | stop Redis under load, `DEL routesync:epoch` | recover, 0 double-booking | TBD | TBD |
+| T6 Postgres pause | pause Postgres mid-claim | recover, 0 double-booking | TBD | TBD |
+| T7 SIGTERM under load | 100 WS open | 100 × 1001, exit 0 within 15 s | TBD | n/a |
 
-- Single instance only.
-- No Redis Pub/Sub.
+Raw results: `docs/benchmarks/raw/`. Summary: `docs/benchmarks/results.md`.
+
+## Design
+
+- [docs/architecture.md](docs/architecture.md): components, data model, state machine, failure modes, verification plan
+- [docs/decisions.md](docs/decisions.md): architecture decision records
+- [docs/open-questions.md](docs/open-questions.md): resolved questions and defaults
+
+## Limitations
+
+- Single instance. Redis Pub/Sub fan-out is not implemented.
 - No admin WebSocket.
 - Live driver location push is not implemented.
-- The Postgres pool acquire cap (150 ms) is part of the uncommitted Phase 6 work and is not in the committed code.
-</Content>
+- Benchmarks are from one machine and are not a production capacity claim.
