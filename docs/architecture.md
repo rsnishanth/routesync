@@ -206,11 +206,13 @@ Estimated memory for **5,000 active drivers**: ~**2.5 MB** raw (well under 15 MB
 
 | Key | Type | Fields / Score / Member | Purpose |
 | :--- | :--- | :--- | :--- |
-| `drivers:geo` | Sorted Set (GEO) | Member: `driver_id`; Score: geohash `(lon, lat)` | Contains **only online, `AVAILABLE` drivers** with fresh pings since current epoch. Queried by `GEOSEARCH`. |
-| `drivers:heartbeat` | Sorted Set | Member: `driver_id`; Score: `server_now_ms` (Unix ms) | Freshness tracking for all online drivers using server clock (immune to phone clock skew). |
-| `driver:{driver_id}` | Hash | `status` (`OFFLINE`\|`AVAILABLE`\|`ON_TRIP`), `lat`, `lon`, `heading`, `speed`, `client_ts`, `server_ts`, `active_trip_id`, `rider_id` | Last known position (Redis only), out-of-order guard (`client_ts`), and zero-DB WS routing for `ON_TRIP` updates. |
+| `drivers:geo` | Sorted Set (GEO) | Member: `driver_id`; Score: geohash `(lon, lat)` | Contains only online `AVAILABLE` (and non-`ON_TRIP`) drivers with fresh pings since current epoch. Queried by `GEOSEARCH`. |
+| `drivers:seen` | Sorted Set | Member: `driver_id`; Score: `server_now_ms` (Unix ms) | Freshness tracking for online drivers using server clock (immune to phone clock skew). |
+| `drivers:available` | Set | Member: `driver_id` | Guard set of `AVAILABLE` drivers updated by `PUT /v1/drivers/:id/availability`; prevents `OFFLINE` drivers from entering `drivers:geo`. |
+| `drivers:on_trip` | Set | Member: `driver_id` | Guard set of `ON_TRIP` drivers hydrated from PostgreSQL; prevents busy drivers from entering `drivers:geo`. |
+| `drivers:last_ts` | Hash | Field: `driver_id`; Value: fixed-width UTC RFC 3339 nano string | Per-driver last-accepted device timestamp for exact out-of-order detection without IEEE-754 precision loss. |
 | `ws:ticket:{ticket}` | String (`EX 30`) | JSON `{"role":"rider|driver","user_id":"uuid"}` | Single-use WS handshake ticket, consumed atomically via `GETDEL`. |
-| `routesync:epoch` | String | UUID generated on boot / rebuild | Checked on every location write; missing or changed value triggers geo rebuild from fresh pings only. |
+| `routesync:epoch` | String | UUIDv4 generated on cold start / rebuild | Fixed key name checked on every location write; missing or changed value triggers rebuild and `ON_TRIP` re-hydration. |
 
 > **Why not Redis TTL (`EXPIRE`) for stale drivers?**  
 > Redis cannot expire individual members of a Sorted Set / GEO index. Keyspace expiry notifications are unreliable fire-and-forget Pub/Sub that drop events on disconnect. A dedicated `drivers:heartbeat` ZSET scanned by `ZRANGEBYSCORE` is deterministic, crash-safe, and atomic.
@@ -482,7 +484,7 @@ When a driver is matched, the trip enters **`MATCHED`** (offer pending) with `of
 2. **Candidate discovery (Redis Lua script):**  
    For radius tiers **`[5 km, 10 km]`** (single expansion):
    - First check `GET routesync:epoch` matches `expected_epoch`; if missing or changed, trigger epoch rebuild (Section 14) and return `503 Service Unavailable`.
-   - Execute `GEOSEARCH drivers:geo FROMLONLAT $lon $lat BYRADIUS $r km ASC COUNT 25 WITHDIST` (straight-line / haversine).
+   - Execute `GEOSEARCH drivers:geo FROMLONLAT $lon $lat BYRADIUS $r km ASC COUNT 25 WITHDIST` (straight-line / haversine; `drivers:geo` is gated by `drivers:available` and `drivers:on_trip`).
    - Skip any `driver_id` in `excluded_driver_ids`.
    - Read `ZSCORE drivers:heartbeat $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 30,000 ms), **lazily remove** from `drivers:geo` and `drivers:heartbeat` and skip.
    - Return up to 25 fresh `(driver_id, distance_m)` pairs nearest-first.
@@ -594,86 +596,85 @@ SELECT * FROM inserted_trip;
 
 ## 5. Driver Location Ingestion & Stale-Driver Eviction
 
-### 5.1 Ingestion Path
+### 5.1 Ingestion Path (Phase 3 Update — see `ADR-029`)
 
-- **Primary transport:** `PUT /v1/drivers/location` (HTTP keep-alive), **batched by the client every 1 to 3 seconds**. Returns `202 Accepted` after validation, rate-limit check, and enqueue.
-- **Secondary transport (optional):** WebSocket frame `{"type": "location.update", ...}` routed into the same `LocationIngestor` (not required for targets).
-- **Batch payload:**
+- **Primary transport:** `PUT /v1/drivers/location` (HTTP keep-alive), auth required, **`driver` role only** (driver ID taken strictly from token `sub`), rate limited per driver ID. Returns **`202 Accepted`** with `{"accepted": n, "dropped_out_of_order": m}`.
+- **Secondary transport (optional, future):** WebSocket frame `{"type": "location.update", ...}` (not required for v1 targets).
+- **Batch payload:** Bare JSON array of `{"lat","lng","ts"}` objects (`ts` is RFC 3339, driver device time used only for out-of-order checks):
   ```json
-  {
-    "updates": [
-      {
-        "lat": 12.9716,
-        "lon": 77.5946,
-        "heading": 182.5,
-        "speed_mps": 8.4,
-        "client_ts_ms": 1766203158120
-      }
-    ]
-  }
+  [
+    {
+      "lat": 12.9716,
+      "lng": 77.5946,
+      "ts": "2026-12-20T05:00:00Z"
+    }
+  ]
   ```
-  *(Driver identity is always taken from the authenticated token, never trusted from the JSON body. Batch size is capped, e.g., max 20 points per request.)*
-- **Validation & clock-skew guard:**
-  - Reject out-of-bounds coordinates (`lat ∉ [-90, 90]`, `lon ∉ [-180, 180]`) with `400 Bad Request`.
-  - Reject timestamps > 30 s in the future or > 60 s in the past relative to server clock.
-  - Always store **`server_now_ms`** as the freshness score in `drivers:heartbeat`.
+  *(Driver identity is always taken from the authenticated token subject, never from the JSON body. Max batch size is `LOCATION_MAX_BATCH`, default **50**; larger batches return `400 BATCH_TOO_LARGE`.)*
+- **Validation:**
+  - Empty array or any malformed point (`lat ∉ [-90, 90]`, `lng ∉ [-180, 180]`, missing required field, invalid RFC 3339 `ts`) rejects the **entire batch** with `400 VALIDATION_ERROR` and performs zero Redis writes.
+  - Out-of-order timestamps (strictly older than the driver's last-accepted `ts`) are **not** errors; they are dropped and counted in `dropped_out_of_order`.
+  - Freshness scores in `drivers:seen` always use **`server_now_ms`** (never device clock).
 - **Status invariant:** Location pings **never** change a driver's `AVAILABLE`/`OFFLINE`/`ON_TRIP` status. Drivers (or admins) must explicitly call `PUT /v1/drivers/:id/availability`.
 
-### 5.2 Micro-Batching & Load Shedding
+### 5.2 Synchronous Lua Batch Execution (Option A)
 
-1. Auth middleware extracts `driver_id`; **per-driver rate limiter** checks token bucket (Section 15), returning `429` if exceeded.
-2. Handler validates coordinates and keeps the newest valid entry per `driver_id` inside the HTTP batch.
-3. Non-blocking enqueue into `ingestor.queue` (bounded, e.g., 4,096 slots). If full, return **`503 Service Unavailable`** (`Retry-After: 1`) and increment `routesync_location_ingest_total{result="shed_overload"}`.
-4. Worker pool (4–8 workers) drains up to 100 items or flushes every **15 ms**, coalescing duplicates per `driver_id`, and sends one pipelined Redis Lua call per unique driver.
-   - Trade-off: an abrupt `SIGKILL` drops at most 15 ms of un-flushed GPS pings (acceptable for ephemeral coordinates; no GPS history persisted in v1).
+1. Auth middleware extracts `driver_id` (`claims.Subject`) and verifies `driver` role; **per-driver rate limiter** checks token bucket (Section 15), returning `429 RATE_LIMITED` if exceeded.
+2. Handler validates batch length (`LOCATION_MAX_BATCH`, default `50`) and every point synchronously.
+3. Handler executes **one Redis Lua script call** (`EVALSHA` with `EVAL` fallback on `NOSCRIPT`) under `REDIS_OP_TIMEOUT` (default `50ms`), returning exact `{"accepted": n, "dropped_out_of_order": m}` in `202 Accepted`.
+4. The async coalescing micro-batcher from `ADR-004` is deferred until Phase 6 load testing (`T1`) shows it is needed.
 
-### 5.3 Redis Location Update Lua Script (Epoch Check + `ON_TRIP` Isolation)
+### 5.3 Redis Location Update Lua Script (Epoch Check + `drivers:available` & `ON_TRIP` Guards)
 
 ```lua
 -- KEYS[1]: drivers:geo
--- KEYS[2]: drivers:heartbeat
--- KEYS[3]: driver:{driver_id}
--- KEYS[4]: routesync:epoch
--- ARGV: driver_id, lat, lon, heading, speed, client_ts, server_ts, expected_epoch
+-- KEYS[2]: drivers:seen
+-- KEYS[3]: drivers:on_trip
+-- KEYS[4]: drivers:last_ts
+-- KEYS[5]: routesync:epoch
+-- KEYS[6]: drivers:available
+-- ARGV[1]: driver_id
+-- ARGV[2]: expected_epoch
+-- ARGV[3]: server_now_ms
+-- ARGV[4..]: repeating triples (lat, lng, normalized_utc_rfc3339nano_ts)
 
--- 1. Check routesync:epoch: missing OR changed triggers rebuild from fresh pings
-local cur_epoch = redis.call('GET', KEYS[4])
-if (not cur_epoch) or (cur_epoch ~= ARGV[8]) then
+local cur_epoch = redis.call('GET', KEYS[5])
+if (not cur_epoch) or (cur_epoch ~= ARGV[2]) then
     return { -1, cur_epoch or '' }
 end
 
--- 2. Out-of-order protection using validated client_ts
-local prev_client_ts = tonumber(redis.call('HGET', KEYS[3], 'client_ts') or '0')
-local new_client_ts = tonumber(ARGV[6])
-if new_client_ts < prev_client_ts then
-    return { 0 } -- stale reordered packet, ignore
+local last_ts = redis.call('HGET', KEYS[4], ARGV[1])
+local is_on_trip = redis.call('SISMEMBER', KEYS[3], ARGV[1])
+local is_available = redis.call('SISMEMBER', KEYS[6], ARGV[1])
+local accepted = 0
+local dropped = 0
+local newest_lat = nil
+local newest_lng = nil
+
+for i = 4, #ARGV, 3 do
+    local lat = ARGV[i]
+    local lng = ARGV[i + 1]
+    local ts = ARGV[i + 2]
+    if last_ts ~= false and ts < last_ts then
+        dropped = dropped + 1
+    else
+        last_ts = ts
+        newest_lat = lat
+        newest_lng = lng
+        accepted = accepted + 1
+    end
 end
 
--- 3. Read current status (location pings NEVER alter status!)
-local status = redis.call('HGET', KEYS[3], 'status') or 'OFFLINE'
-local active_trip_id = redis.call('HGET', KEYS[3], 'active_trip_id') or ''
-local rider_id = redis.call('HGET', KEYS[3], 'rider_id') or ''
-
--- 4. Update last known position + heartbeat (scored by server_ts!)
-redis.call('HSET', KEYS[3],
-    'lat', ARGV[2],
-    'lon', ARGV[3],
-    'heading', ARGV[4],
-    'speed', ARGV[5],
-    'client_ts', ARGV[6],
-    'server_ts', ARGV[7]
-)
-redis.call('ZADD', KEYS[2], ARGV[7], ARGV[1])
-
--- 5. ONLY index AVAILABLE drivers in drivers:geo; ON_TRIP updates position only
-if status == 'AVAILABLE' then
-    redis.call('GEOADD', KEYS[1], ARGV[3], ARGV[2], ARGV[1])
+if accepted > 0 then
+    redis.call('HSET', KEYS[4], ARGV[1], last_ts)
+    redis.call('ZADD', KEYS[2], ARGV[3], ARGV[1])
+    if is_available == 1 and is_on_trip == 0 then
+        redis.call('GEOADD', KEYS[1], newest_lng, newest_lat, ARGV[1])
+    end
 end
 
-return { 1, status, active_trip_id, rider_id }
+return { 1, accepted, dropped }
 ```
-
-When `status == 'ON_TRIP'` and `rider_id ~= ''`, the worker forwards the coordinate to the WS Hub for the rider, **throttled to at most 1 push/sec per trip**.
 
 ### 5.4 Stale-Driver Eviction (Two-Layer Defense)
 
@@ -967,10 +968,10 @@ Every Redis and PostgreSQL call receives the **derived HTTP request `context.Con
 | :--- | :--- | :--- |
 | Global HTTP request middleware | `2 s` (`http.Server` ReadHeaderTimeout `5 s`, WriteTimeout `10 s`, IdleTimeout `60 s`) | `504 Gateway Timeout` or `503 Service Unavailable` |
 | `POST /v1/trips` end-to-end match budget | `500 ms` | `503 Service Unavailable` + `Retry-After: 1` (never silently dropped) |
-| Redis `GEOSEARCH` / Lua / `GETDEL` | `50 ms` (pool dial `500 ms`, read/write `100 ms`) | Fail fast; matching returns `503` |
+| Redis `GEOSEARCH` / Lua / `GETDEL` (`REDIS_OP_TIMEOUT`) | `50 ms` (default, configurable; pool dial `500 ms`, read/write `100 ms`) | Fail fast; returns `503` |
 | PostgreSQL startup connect (`DB_CONNECT_TIMEOUT`) | `5 s` (default, configurable) | Fail startup with clear error |
 | PostgreSQL general query (`DB_QUERY_TIMEOUT`) | `500 ms` (default, configurable) | Roll back / fail request cleanly |
-| PostgreSQL `pgxpool` acquire | **TBD — deferred to Phase 3 decision list** *(prior `150 ms` proposal not yet finalized)* | `503 Service Unavailable` when decided |
+| PostgreSQL `pgxpool` acquire | **DEFERRED** *(do not implement in Phase 3)* | `503 Service Unavailable` when decided |
 | PostgreSQL match claim CTE | `250 ms` (`statement_timeout = '300ms'` per tx) | Roll back cleanly; return `503` |
 | PostgreSQL trip transition tx | `500 ms` | Roll back cleanly; return `503` |
 | Background workers (outbox, reconciler, reaper) | `5 s` per tick (derived from service root shutdown context) | Log timeout, release locks, retry next tick |
@@ -984,42 +985,46 @@ Load shedding additionally rejects incoming `POST /v1/trips` requests with `503 
 
 Because Redis holds live heartbeats while PostgreSQL holds authoritative `availability_status`, the two stores could drift if a driver disconnects abruptly or a Redis eviction completes without updating Postgres.
 
-- **Schedule:** Every **10 seconds** (`RECONCILE_INTERVAL`), single background worker (guarded by PG advisory lock in v2).
+- **Schedule:** Every **10 seconds** (`RECONCILE_INTERVAL`), single background worker started from `main` and stopped by the root context on shutdown (guarded by PG advisory lock in v2).
 - **Procedure:**
-  1. Query Redis `ZRANGEBYSCORE drivers:heartbeat -inf (server_now_ms - 30000) LIMIT 0 500` (`STALE_DRIVER_TTL = 30s`).
-  2. For each stale `driver_id`:
-     - Remove from `drivers:geo` and `drivers:heartbeat`.
-     - If Redis `status == 'AVAILABLE'`: set Redis `status = 'OFFLINE'` and execute guarded Postgres update:
+  1. **Evict expired heartbeats from Redis:** Query `ZRANGEBYSCORE drivers:seen -inf (server_now_ms - stale_ttl_ms) LIMIT 0 500` (`STALE_DRIVER_TTL = 30s`). For each expired member not in `drivers:on_trip`, remove from `drivers:geo` and `drivers:seen`.
+  2. **Reconcile PostgreSQL `AVAILABLE` drivers in batches of 500:**
+     - Select `AVAILABLE` drivers ordered by `last_seen_at ASC NULLS FIRST, id ASC` in pages of 500.
+     - Check membership in `drivers:geo` (`GEOPOS`) and heartbeat score in `drivers:seen` (`ZSCORE`).
+     - If present in `drivers:geo` with a fresh `drivers:seen` timestamp, batch-update `last_seen_at` in PostgreSQL (timestamp only — no GPS coordinates).
+     - If missing from `drivers:geo` and `COALESCE(last_seen_at, updated_at) < now - STALE_DRIVER_TTL`, mark `OFFLINE` in PostgreSQL using:
        ```sql
        UPDATE drivers
        SET availability_status = 'OFFLINE',
-           last_seen_at        = to_timestamp($2 / 1000.0),
            version             = version + 1,
            updated_at          = NOW()
-       WHERE id = $1
+       WHERE id = ANY($1::uuid[])
          AND availability_status = 'AVAILABLE'
          AND active_trip_id IS NULL;
        ```
-       *(If a matcher claimed the driver concurrently, 0 rows update — `ON_TRIP` is never clobbered.)*
-     - If Redis `status == 'ON_TRIP'`: **do NOT change DB status or cancel the trip**. Emit a rate-limited `trip.driver_stale` WS warning to the rider.
-  3. **Drift backstop (every 30 s):** Scan `drivers WHERE availability_status = 'AVAILABLE'` in small batches and verify each ID has a valid score in `drivers:heartbeat` ≥ `now - 30s`. Any `AVAILABLE` PG driver missing from Redis entirely (e.g., evicted during a transient failure or Redis restart) is marked `OFFLINE` in PG so both stores converge.
+       *(If a matcher claimed the driver concurrently, that row is skipped — `ON_TRIP` is never touched or clobbered.)*
+  3. **Availability toggle drift repair:** `PUT /v1/drivers/:id/availability` commits PostgreSQL first, then updates Redis (`503` on Redis failure; PG change stays committed, retry safe). The reconciler repairs drift on subsequent ticks.
 - **Recovery rule:** Because location pings never change status, a reconciled `OFFLINE` driver must explicitly toggle `PUT /v1/drivers/:id/availability` (`AVAILABLE`) when returning online.
 
 ---
 
 ## 14. Redis Epoch & Geo Index Rebuild
 
-- **Sentinel key:** `routesync:epoch` (Redis String holding a UUID). Go caches `expected_epoch` in memory.
-- **Check on every write & read:** Both the location-update Lua script and the matching candidate Lua script compare Redis `GET routesync:epoch` against `expected_epoch`.
-  - **Missing** (Redis restarted without persistence or `FLUSHALL`).
-  - **Changed** (Redis restored from an older snapshot, replaced by another instance, or manually modified).
-- **Rebuild procedure (singleflight-coalesced, blocks matching briefly with `503`):**
-  1. Mark internal readiness flag `rebuilding = true` (new match requests immediately receive `503 Retry-After: 1`).
-  2. Delete untrusted spatial/heartbeat keys (`DEL drivers:geo drivers:heartbeat`). **Old geo data is never trusted.**
-  3. Query PostgreSQL for all active trips (`SELECT driver_id, id, rider_id FROM trips WHERE status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS')`) and write `driver:{id}` hashes with `status = 'ON_TRIP'`, `active_trip_id`, `rider_id` so incoming fresh pings from busy drivers **never** enter `drivers:geo`.
-  4. Leave non-busy drivers out of `drivers:geo`; **repopulate `drivers:geo` and `drivers:heartbeat` exclusively from fresh incoming pings** from drivers whose status is `AVAILABLE`.
-  5. Generate a fresh `new_epoch` UUID, write `SET routesync:epoch <new_epoch>`, update Go's `expected_epoch = new_epoch`, and set `rebuilding = false`.
-- **Observability:** Increment `routesync_redis_epoch_rebuilds_total{reason="missing|changed"}` and emit a `WARN` structured log with duration and count of hydrated `ON_TRIP` drivers.
+- **Sentinel key:** `routesync:epoch` (fixed Redis String key holding a UUIDv4). Go caches `expected_epoch` in memory.
+- **Cold start (before `/readyz` returns `200`):**
+  1. If `routesync:epoch` is missing, set it to a new UUIDv4 (`SET routesync:epoch <uuid> NX`), then read the active value as `expected_epoch`.
+  2. Load all `ON_TRIP` drivers from PostgreSQL (`SELECT id FROM drivers WHERE availability_status = 'ON_TRIP'`) into the Redis guard set `drivers:on_trip`.
+- **Check on every location write (and planned matching read):** The Lua script compares Redis `GET routesync:epoch` against `expected_epoch`.
+  - **Missing** (Redis restarted without persistence, `DEL`, or `FLUSHALL`).
+  - **Changed** (Redis restored from an older snapshot, replaced, or manually modified).
+- **Rebuild procedure (singleflight-coalesced):**
+  1. Mark internal `rebuilding = true` (Phase 4 matching will return `503 Retry-After: 1` while rebuilding).
+  2. Delete untrusted spatial/heartbeat/guard keys (`DEL drivers:geo drivers:seen drivers:last_ts drivers:on_trip`). **Old geo data is never trusted.**
+  3. Query PostgreSQL for all `ON_TRIP` drivers (`SELECT id FROM drivers WHERE availability_status = 'ON_TRIP'`) and populate `drivers:on_trip` so fresh pings from busy drivers **never** enter `drivers:geo`.
+  4. Repopulate `drivers:geo` and `drivers:seen` exclusively from fresh incoming pings.
+  5. Generate a fresh `new_epoch` UUIDv4, write `SET routesync:epoch <new_epoch>`, update Go's `expected_epoch = new_epoch`, and set `rebuilding = false`.
+  6. For `PUT /v1/drivers/location`, retry the Lua write **once** with the new epoch and return `202` (or `503` if rebuild/retry fails).
+- **Observability:** Emit a `WARN` structured log with reason (`missing`|`changed`), duration, and count of hydrated `ON_TRIP` drivers (Prometheus counter registration deferred past Phase 3).
 
 ---
 
@@ -1030,9 +1035,8 @@ Because Redis holds live heartbeats while PostgreSQL holds authoritative `availa
 - **Default limits (tuned for 1–3 s client batching):**
   - Sustained refill rate: **2 requests/sec per driver** (6× headroom over 3 s batches, 2× over 1 s batches).
   - Burst capacity: **5 requests** (`LOCATION_RATE_LIMIT_BURST=5`).
-  - Idle limiter entries evicted periodically (Phase 3 item: evict every 5 min if unseen > 10 min) so memory stays bounded to active drivers.
-- **Behavior when exceeded:** Immediately reject with **`429 Too Many Requests`** + `Retry-After: 1`, increment `routesync_location_rate_limited_total`, and skip enqueue.
-- **Global overload:** Separate from per-driver limits, if `ingestor.queue` is full, return `503 Service Unavailable`.
+  - Idle limiter entries evicted every **5 minutes** (removing entries unseen > 10 minutes), stopped via the root context on shutdown, so memory stays bounded to active drivers.
+- **Behavior when exceeded:** Immediately reject with **`429 Too Many Requests`** (`RATE_LIMITED`) + `Retry-After: 1` and skip Redis.
 
 ---
 
@@ -1107,11 +1111,12 @@ Tokens carry `role` ∈ {`rider`, `driver`, `admin`} and `sub` (subject identifi
 | `GET` | `/readyz` | Public | `200 OK` | `503` (dependency body) |
 | `POST` | `/v1/drivers` | `admin` | `201 Created` | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `409 VEHICLE_PLATE_EXISTS`, `500 INTERNAL_ERROR` |
 | `GET` | `/v1/drivers/:id` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `500 INTERNAL_ERROR` |
-| `PUT` | `/v1/drivers/:id/availability` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `400 INVALID_REQUEST`, `400 INVALID_STATUS`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `409 DRIVER_ON_TRIP`, `500 INTERNAL_ERROR` |
+| `PUT` | `/v1/drivers/location` | `driver` (own ID from token `sub`) | `202 Accepted` (`{"accepted":n,"dropped_out_of_order":m}`) | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `400 BATCH_TOO_LARGE`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `429 RATE_LIMITED`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
+| `PUT` | `/v1/drivers/:id/availability` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `400 INVALID_REQUEST`, `400 INVALID_STATUS`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `409 DRIVER_ON_TRIP`, `503 REDIS_UNAVAILABLE`, `500 INTERNAL_ERROR` |
 
 ### 18.3 Canonical Error Codes
 
 All error responses use `{"error":{"code":"<CODE>","message":"<text>","request_id":"<uuidv4>"}}`.
 
-- **Implemented in Phase 2:** `UNAUTHORIZED`, `FORBIDDEN`, `INVALID_REQUEST`, `VALIDATION_ERROR`, `VEHICLE_PLATE_EXISTS`, `DRIVER_NOT_FOUND`, `DRIVER_ON_TRIP`, `INVALID_STATUS`, `INVALID_DRIVER_ID`, `RATE_LIMITED` (middleware ready for Phase 3), `INTERNAL_ERROR`.
+- **Implemented in Phases 2–3:** `UNAUTHORIZED`, `FORBIDDEN`, `INVALID_REQUEST`, `VALIDATION_ERROR`, `BATCH_TOO_LARGE`, `VEHICLE_PLATE_EXISTS`, `DRIVER_NOT_FOUND`, `DRIVER_ON_TRIP`, `INVALID_STATUS`, `INVALID_DRIVER_ID`, `RATE_LIMITED`, `REDIS_UNAVAILABLE`, `INTERNAL_ERROR`.
 - **Planned for Phase 4 (Matching & Trips):** `NO_DRIVER_FOUND`, `ACTIVE_TRIP_EXISTS`, `IDEMPOTENCY_KEY_REUSED`.

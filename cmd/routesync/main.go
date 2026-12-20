@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/rsnishanth/routesync/internal/config"
 	"github.com/rsnishanth/routesync/internal/driver"
 	"github.com/rsnishanth/routesync/internal/httpapi"
+	"github.com/rsnishanth/routesync/internal/location"
 	"github.com/rsnishanth/routesync/internal/observability"
 	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	redisplatform "github.com/rsnishanth/routesync/internal/platform/redis"
@@ -71,17 +73,44 @@ func run() error {
 		logger.Info("redis client closed")
 	}()
 
+	driverStore := driver.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	locationStore := location.NewRedisStore(redisClient, driverStore, logger, cfg.RedisOpTimeout)
+	if err := locationStore.Initialize(ctx); err != nil {
+		return fmt.Errorf("init location store: %w", err)
+	}
+
 	redisPinger := httpapi.PingerFunc(func(pctx context.Context) error {
+		if !locationStore.Ready() {
+			return errors.New("location store not initialized")
+		}
 		return redisClient.Ping(pctx).Err()
 	})
-	driverStore := driver.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+
+	var bgWG sync.WaitGroup
+	rateLimiter := httpapi.NewDriverRateLimiter(cfg.LocationRateLimitRPS, cfg.LocationRateLimitBurst)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		rateLimiter.StartEviction(ctx, 5*time.Minute, 10*time.Minute)
+	}()
+
+	reconciler := location.NewReconciler(driverStore, locationStore, logger, cfg.ReconcileInterval, cfg.StaleDriverTTL)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		reconciler.Run(ctx)
+	}()
 
 	router := httpapi.NewRouter(httpapi.RouterDeps{
-		Logger:   logger,
-		Postgres: pgPool,
-		Redis:    redisPinger,
-		Verifier: signer,
-		Drivers:  driverStore,
+		Logger:           logger,
+		Postgres:         pgPool,
+		Redis:            redisPinger,
+		Verifier:         signer,
+		Drivers:          driverStore,
+		LocationIngestor: locationStore,
+		AvailSync:        locationStore,
+		RateLimiter:      rateLimiter,
+		LocationMaxBatch: cfg.LocationMaxBatch,
 	})
 
 	apiSrv := &http.Server{
@@ -137,6 +166,18 @@ func run() error {
 	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("metrics server shutdown: %w", err))
 	}
+
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-shutdownCtx.Done():
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("background workers shutdown: %w", shutdownCtx.Err()))
+	}
+
 	if shutdownErr != nil {
 		return shutdownErr
 	}

@@ -21,6 +21,8 @@ const (
 	defaultReconcileInterval      = 10 * time.Second
 	defaultLocationRateLimitRPS   = 2
 	defaultLocationRateLimitBurst = 5
+	defaultLocationMaxBatch       = 50
+	defaultRedisOpTimeout         = 50 * time.Millisecond
 	defaultDBQueryTimeout         = 500 * time.Millisecond
 	defaultDBConnectTimeout       = 5 * time.Second
 	minAuthHMACSecretBytes        = 32
@@ -39,6 +41,8 @@ type Config struct {
 	ReconcileInterval      time.Duration
 	LocationRateLimitRPS   int
 	LocationRateLimitBurst int
+	LocationMaxBatch       int
+	RedisOpTimeout         time.Duration
 	DBQueryTimeout         time.Duration
 	DBConnectTimeout       time.Duration
 }
@@ -117,6 +121,16 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	locationMaxBatch, err := parsePositiveInt(lookup, "LOCATION_MAX_BATCH", defaultLocationMaxBatch)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	redisOpTimeout, err := parseDuration(lookup, "REDIS_OP_TIMEOUT", defaultRedisOpTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	dbQueryTimeout, err := parseDuration(lookup, "DB_QUERY_TIMEOUT", defaultDBQueryTimeout)
 	if err != nil {
 		errs = append(errs, err)
@@ -143,6 +157,8 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		ReconcileInterval:      reconcileInterval,
 		LocationRateLimitRPS:   rateLimitRPS,
 		LocationRateLimitBurst: rateLimitBurst,
+		LocationMaxBatch:       locationMaxBatch,
+		RedisOpTimeout:         redisOpTimeout,
 		DBQueryTimeout:         dbQueryTimeout,
 		DBConnectTimeout:       dbConnectTimeout,
 	}, nil

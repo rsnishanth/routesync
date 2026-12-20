@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -78,5 +79,43 @@ func TestDriverRateLimiter_429UsesStandardErrorBody(t *testing.T) {
 	r.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 after refill, got %d", rec2.Code)
+	}
+}
+
+func TestDriverRateLimiter_EvictIdleAndStopViaContext(t *testing.T) {
+	limiter := NewDriverRateLimiter(2, 5)
+	base := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	limiter.now = func() time.Time { return base }
+
+	if !limiter.Allow("stale-driver") {
+		t.Fatal("expected stale-driver first request to pass")
+	}
+
+	// Advance 11 minutes; fresh-driver arrives now.
+	limiter.now = func() time.Time { return base.Add(11 * time.Minute) }
+	if !limiter.Allow("fresh-driver") {
+		t.Fatal("expected fresh-driver first request to pass")
+	}
+
+	removed := limiter.EvictIdle(10 * time.Minute)
+	if removed != 1 {
+		t.Fatalf("expected 1 evicted entry, got %d", removed)
+	}
+	if limiter.Len() != 1 {
+		t.Fatalf("expected 1 remaining entry, got %d", limiter.Len())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		limiter.StartEviction(ctx, 10*time.Millisecond, 10*time.Minute)
+	}()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected StartEviction to stop on context cancellation")
 	}
 }

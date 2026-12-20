@@ -60,6 +60,12 @@ func TestLoadFrom_Defaults(t *testing.T) {
 	if cfg.LocationRateLimitBurst != 5 {
 		t.Errorf("expected LocationRateLimitBurst 5, got %d", cfg.LocationRateLimitBurst)
 	}
+	if cfg.LocationMaxBatch != 50 {
+		t.Errorf("expected LocationMaxBatch 50, got %d", cfg.LocationMaxBatch)
+	}
+	if cfg.RedisOpTimeout != 50*time.Millisecond {
+		t.Errorf("expected RedisOpTimeout 50ms, got %s", cfg.RedisOpTimeout)
+	}
 	if cfg.DBQueryTimeout != 500*time.Millisecond {
 		t.Errorf("expected DBQueryTimeout 500ms, got %s", cfg.DBQueryTimeout)
 	}
@@ -78,6 +84,8 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	env["RECONCILE_INTERVAL"] = "15s"
 	env["LOCATION_RATE_LIMIT_RPS"] = "4"
 	env["LOCATION_RATE_LIMIT_BURST"] = "10"
+	env["LOCATION_MAX_BATCH"] = "25"
+	env["REDIS_OP_TIMEOUT"] = "75ms"
 	env["DB_QUERY_TIMEOUT"] = "750ms"
 	env["DB_CONNECT_TIMEOUT"] = "8s"
 
@@ -109,6 +117,12 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	}
 	if cfg.LocationRateLimitBurst != 10 {
 		t.Errorf("expected LocationRateLimitBurst 10, got %d", cfg.LocationRateLimitBurst)
+	}
+	if cfg.LocationMaxBatch != 25 {
+		t.Errorf("expected LocationMaxBatch 25, got %d", cfg.LocationMaxBatch)
+	}
+	if cfg.RedisOpTimeout != 75*time.Millisecond {
+		t.Errorf("expected RedisOpTimeout 75ms, got %s", cfg.RedisOpTimeout)
 	}
 	if cfg.DBQueryTimeout != 750*time.Millisecond {
 		t.Errorf("expected DBQueryTimeout 750ms, got %s", cfg.DBQueryTimeout)
@@ -184,6 +198,10 @@ func TestLoadFrom_InvalidValues(t *testing.T) {
 		{name: "invalid RECONCILE_INTERVAL", key: "RECONCILE_INTERVAL", value: "bad", wantContain: "RECONCILE_INTERVAL"},
 		{name: "invalid LOCATION_RATE_LIMIT_RPS", key: "LOCATION_RATE_LIMIT_RPS", value: "0", wantContain: "LOCATION_RATE_LIMIT_RPS"},
 		{name: "invalid LOCATION_RATE_LIMIT_BURST", key: "LOCATION_RATE_LIMIT_BURST", value: "-1", wantContain: "LOCATION_RATE_LIMIT_BURST"},
+		{name: "zero LOCATION_MAX_BATCH", key: "LOCATION_MAX_BATCH", value: "0", wantContain: "LOCATION_MAX_BATCH"},
+		{name: "non-numeric LOCATION_MAX_BATCH", key: "LOCATION_MAX_BATCH", value: "abc", wantContain: "LOCATION_MAX_BATCH"},
+		{name: "invalid REDIS_OP_TIMEOUT", key: "REDIS_OP_TIMEOUT", value: "bad", wantContain: "REDIS_OP_TIMEOUT"},
+		{name: "zero REDIS_OP_TIMEOUT", key: "REDIS_OP_TIMEOUT", value: "0s", wantContain: "REDIS_OP_TIMEOUT"},
 		{name: "invalid DB_QUERY_TIMEOUT", key: "DB_QUERY_TIMEOUT", value: "-1ms", wantContain: "DB_QUERY_TIMEOUT"},
 		{name: "invalid DB_CONNECT_TIMEOUT", key: "DB_CONNECT_TIMEOUT", value: "0s", wantContain: "DB_CONNECT_TIMEOUT"},
 		{name: "invalid LOG_LEVEL", key: "LOG_LEVEL", value: "verbose", wantContain: "LOG_LEVEL"},

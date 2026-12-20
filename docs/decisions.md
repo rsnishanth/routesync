@@ -403,3 +403,63 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 - **Consequences:**
   - **+** Exact match between API validation and PostgreSQL `CHECK` constraint vocabulary.
   - **−** Clients sending lowercase strings immediately receive `400 INVALID_STATUS`.
+
+---
+
+## ADR-027: Availability Toggle Redis Failure Policy (Commit PG First, Return `503`)
+
+- **Status:** Accepted (Phase 3)
+- **Context:** `PUT /v1/drivers/:id/availability` must update PostgreSQL (authoritative status) and keep Redis (`drivers:geo`, `drivers:seen`, `drivers:on_trip`) in sync, without 2PC.
+- **Decision:** Commit the PostgreSQL transition **first**, then sync Redis (`OFFLINE`: `ZREM drivers:geo`, `ZREM drivers:seen`, `SREM drivers:on_trip`; `AVAILABLE`: `SREM drivers:on_trip`, `ZADD drivers:seen <server_now_ms> <id>`). If Redis fails, return **`503 Service Unavailable`** with the standard error body (`REDIS_UNAVAILABLE`), leaving the PostgreSQL update committed. The background reconciler repairs any drift, and client retries are safe and idempotent.
+- **Alternatives Considered:**
+  - *Silently returning `200 OK` on Redis failure:* Rejected. Hides degraded infrastructure from clients and leaves `OFFLINE` drivers temporarily visible in Redis without signaling the caller to retry.
+  - *Rolling back PostgreSQL when Redis fails:* Rejected. Requires wrapping Redis inside a DB transaction (holding locks across network I/O) and still cannot guarantee atomicity if the commit itself fails after Redis mutates.
+- **Consequences:**
+  - **+** PostgreSQL remains authoritative with no distributed transaction or lock held over Redis I/O.
+  - **+** Callers receive explicit `503` feedback and can retry safely.
+  - **−** Temporary Redis/PG drift is possible during a Redis outage until retry or reconciliation completes.
+
+---
+
+## ADR-028: Cold-Start `routesync:epoch` Initialization & `ON_TRIP` Guard Set Hydration
+
+- **Status:** Accepted (Phase 3)
+- **Context:** If Redis starts empty (cold start) or loses data (`FLUSHALL`, restart without persistence), `routesync:epoch` is missing and `ON_TRIP` drivers could be mistakenly re-added to `drivers:geo` by incoming location pings.
+- **Decision:** Use the fixed key `routesync:epoch`. On startup (before `/readyz` returns `200`), set `routesync:epoch` to a new UUIDv4 if missing (`SET ... NX`), read the active epoch as `expectedEpoch`, and load all `ON_TRIP` drivers from PostgreSQL (`SELECT id FROM drivers WHERE availability_status = 'ON_TRIP'`) into the Redis set `drivers:on_trip`. On runtime epoch mismatch returned by the location Lua script, perform a singleflight rebuild (`DEL` spatial/heartbeat/last-ts/guard keys, re-hydrate `ON_TRIP` from PostgreSQL, `SET routesync:epoch <new-uuid>`), and retry the location write once.
+- **Alternatives Considered:**
+  - *Deferring epoch creation until the first location write:* Rejected. Leaves readiness green while Redis lacks `ON_TRIP` guards, risking `ON_TRIP` leaks into `drivers:geo`.
+  - *Making the epoch key configurable (`ROUTESYNC_EPOCH_KEY`):* Rejected as unnecessary configuration surface for a single internal sentinel key.
+- **Consequences:**
+  - **+** `/readyz` only reports `200` after Redis epoch and `ON_TRIP` guards are initialized.
+  - **+** Runtime `DEL routesync:epoch` triggers safe rebuild with `ON_TRIP` preservation.
+  - **−** Startup depends on both PostgreSQL and Redis being reachable to hydrate the guard set.
+
+---
+
+## ADR-029: Synchronous `PUT /v1/drivers/location` `202` Body & Deferred Micro-Batcher
+
+- **Status:** Accepted (Phase 3; supersedes async micro-batcher timing in `ADR-004` for v1 Phase 3)
+- **Context:** `ADR-004` specified an asynchronous bounded micro-batcher with coalescing per driver, returning `202` immediately before Redis writes complete. However, the Phase 3 endpoint contract requires synchronous `{"accepted": n, "dropped_out_of_order": m}` counts based on Redis's per-driver last-accepted timestamp.
+- **Decision:** Validate the entire JSON array batch `[{"lat","lng","ts"}]` synchronously (`max 50` via `LOCATION_MAX_BATCH`; invalid point → `400 VALIDATION_ERROR`; > max → `400 BATCH_TOO_LARGE`). Execute **one Redis Lua script call per HTTP request** checking `routesync:epoch`, `drivers:on_trip`, and per-driver `drivers:last_ts` (fixed-width UTC RFC 3339 nanosecond string), counting `accepted` and `dropped_out_of_order`, updating `ZADD drivers:seen` (server time) and `GEOADD drivers:geo` (skipped for `ON_TRIP`), and returning `202 Accepted` with `{"accepted": n, "dropped_out_of_order": m}`. Defer the async micro-batcher until Phase 6 load testing (`T1`) demonstrates it is needed.
+- **Alternatives Considered:**
+  - *Fire-and-forget async micro-batcher:* Rejected. Cannot know `dropped_out_of_order` against Redis's stored `last_ts` before replying.
+  - *Bounded micro-batcher with synchronous reply channels:* Rejected for Phase 3 simplicity; adds ~15 ms latency and coordination complexity without demonstrated need yet.
+- **Consequences:**
+  - **+** Exact, deterministic `accepted` and `dropped_out_of_order` counts in every `202` response.
+  - **+** Zero buffered pings lost on abrupt shutdown/crash.
+  - **−** One Redis Lua round-trip per HTTP batch (still cheap since clients batch points every 1–3 s).
+
+---
+
+## ADR-030: `drivers:available` Guard Set for `drivers:geo` Admission
+
+- **Status:** Accepted (Phase 3 Fix)
+- **Context:** Guarding `drivers:geo` solely with `drivers:on_trip` prevents busy drivers from entering the spatial index, but still allows `OFFLINE` drivers who continue sending location pings to pollute `drivers:geo` with ghost candidates that PostgreSQL later has to reject during matching.
+- **Decision:** Maintain a Redis Set `drivers:available`. After PostgreSQL commits `PUT /v1/drivers/:id/availability`, `SADD drivers:available <id>` when `AVAILABLE` and `SREM drivers:available <id>` when `OFFLINE` (using the existing `503` Redis failure policy from `ADR-027`). The location Lua script calls `GEOADD drivers:geo` **only if** the driver is a member of `drivers:available` **and** not a member of `drivers:on_trip`. Otherwise, in-order points are still counted as `accepted` and still update `drivers:seen` and `drivers:last_ts`.
+- **Alternatives Considered:**
+  - *Checking PostgreSQL on every location ping:* Rejected. Reintroduces high-frequency reads on PostgreSQL from hot location ingestion.
+  - *Relying only on `drivers:on_trip` and letting matching filter `OFFLINE` rows:* Rejected. Correctness holds, but ghost `OFFLINE` candidates waste `GEOSEARCH COUNT 25` slots and cause avoidable failed claim queries.
+- **Consequences:**
+  - **+** Keeps `drivers:geo` clean of `OFFLINE` drivers with zero PostgreSQL reads on location ingestion.
+  - **+** `OFFLINE` drivers still have `drivers:seen` and `drivers:last_ts` updated without failing their upload.
+  - **−** One extra `SISMEMBER` inside the location Lua script and one extra `SADD`/`SREM` in the availability sync pipeline (negligible overhead).

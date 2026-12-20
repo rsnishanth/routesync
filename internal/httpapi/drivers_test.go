@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -228,5 +229,47 @@ func TestDriversAPI_StatusMustBeExactUppercase(t *testing.T) {
 			router.ServeHTTP(rec, req)
 			assertStandardError(t, rec, http.StatusBadRequest, "INVALID_STATUS")
 		})
+	}
+}
+
+type failingAvailSync struct{}
+
+func (failingAvailSync) SyncAvailability(_ context.Context, _ uuid.UUID, _ driver.AvailabilityStatus) error {
+	return errors.New("redis down")
+}
+
+func TestDriversAPI_AvailabilityRedisFailureReturns503AndKeepsPGCommit(t *testing.T) {
+	signer, err := auth.NewHMACSigner([]byte("0123456789abcdef0123456789abcdef"), 15*time.Minute)
+	if err != nil {
+		t.Fatalf("init signer: %v", err)
+	}
+	store := newFakeDriverStore()
+	created, _ := store.Create(context.Background(), driver.CreateParams{FullName: "Redis Fail", VehiclePlate: "KA04GH3456"})
+
+	router := httpapi.NewRouter(httpapi.RouterDeps{
+		Logger:    newTestLogger(),
+		Postgres:  okPinger(),
+		Redis:     okPinger(),
+		Verifier:  signer,
+		Drivers:   store,
+		AvailSync: failingAvailSync{},
+	})
+
+	adminToken, _ := signer.Sign("admin-1", auth.RoleAdmin)
+	req := httptest.NewRequest(http.MethodPut, "/v1/drivers/"+created.ID.String()+"/availability", bytes.NewBufferString(`{"status":"AVAILABLE"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assertStandardError(t, rec, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE")
+
+	// PostgreSQL change must remain committed.
+	stored, err := store.GetByID(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("get stored driver: %v", err)
+	}
+	if stored.AvailabilityStatus != driver.StatusAvailable {
+		t.Fatalf("expected PG status to remain AVAILABLE, got %s", stored.AvailabilityStatus)
 	}
 }

@@ -21,9 +21,15 @@ type DriverStore interface {
 	SetAvailability(ctx context.Context, id uuid.UUID, status driver.AvailabilityStatus) (driver.Driver, error)
 }
 
+// AvailabilitySyncer synchronizes committed driver availability changes to Redis.
+type AvailabilitySyncer interface {
+	SyncAvailability(ctx context.Context, driverID uuid.UUID, status driver.AvailabilityStatus) error
+}
+
 type driverHandler struct {
-	logger *slog.Logger
-	store  DriverStore
+	logger    *slog.Logger
+	store     DriverStore
+	availSync AvailabilitySyncer
 }
 
 type createDriverRequest struct {
@@ -124,6 +130,20 @@ func (h *driverHandler) setAvailability(c *gin.Context) {
 			writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to update driver availability")
 		}
 		return
+	}
+
+	if h.availSync != nil {
+		if syncErr := h.availSync.SyncAvailability(c.Request.Context(), d.ID, d.AvailabilityStatus); syncErr != nil {
+			h.logger.Error("availability redis sync failed",
+				"request_id", getRequestID(c),
+				"driver_id", id.String(),
+				"status", string(d.AvailabilityStatus),
+				"error", syncErr,
+			)
+			c.Writer.Header().Set("Retry-After", "1")
+			writeError(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE", "availability saved; failed to sync cache, retry safely")
+			return
+		}
 	}
 
 	c.JSON(http.StatusOK, d)

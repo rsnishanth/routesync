@@ -103,3 +103,45 @@ All items below are **RESOLVED** for Phase 2 and beyond (superseding earlier pla
 
 ### P2-8: Database Timeout Config Keys — **RESOLVED**
 - **Decision:** Expose `DB_QUERY_TIMEOUT` (default `500ms`) and `DB_CONNECT_TIMEOUT` (default `5s`). The proposed `150ms` `pgxpool` acquire cap is deferred to the Phase 3 decision list.
+
+---
+
+## Addendum: Phase 3 defaults
+
+All items below are **RESOLVED** for Phase 3 and beyond (superseding earlier placeholder values in `architecture.md` and `decisions.md` where noted).
+
+### P3-1: Location Batch Limit (`LOCATION_MAX_BATCH`) — **RESOLVED**
+- **Decision:** Max **50** updates per `PUT /v1/drivers/location` request (configured via `LOCATION_MAX_BATCH`, default `50`). Larger batches return `400 BATCH_TOO_LARGE` using the standard error body.
+- **Rationale:** Covers typical 1–3 s client batching plus short offline catch-up queues while bounding per-request validation and Lua execution work.
+
+### P3-2: Invalid Point & Out-of-Order Timestamp Policy — **RESOLVED**
+- **Decision:** Payload is a bare JSON array of `{"lat","lng","ts"}` objects (`ts` in RFC 3339 format, device time). Any malformed point (`lat` outside `[-90, 90]`, `lng` outside `[-180, 180]`, missing required field, bad timestamp) or empty array rejects the **entire batch** with `400 VALIDATION_ERROR` and performs **no Redis writes**. Out-of-order timestamps (`ts` strictly older than the driver's last-accepted `ts`) are **not** errors; they are dropped and counted. No past-skew rejection is applied so out-of-order points are reliably classified and counted; freshness is always measured using server ingestion time in `drivers:seen`.
+- **Rationale:** All-or-nothing validation prevents partial corruption from buggy clients, while dropping out-of-order packets avoids failing legitimate mobile uploads after network reordering.
+
+### P3-3: Synchronous `202` Response Body (Option A) — **RESOLVED**
+- **Decision:** `PUT /v1/drivers/location` returns `202 Accepted` with `{"accepted": n, "dropped_out_of_order": m}` computed synchronously by a single Redis Lua script call per request (deferring the async coalescing micro-batcher from `ADR-004` until Phase 6 load tests show it is needed). See `ADR-029`.
+- **Rationale:** An asynchronous fire-and-forget queue cannot return accurate `dropped_out_of_order` counts against Redis's stored `last_ts`. Synchronous Lua evaluation per HTTP batch is simpler, guarantees exact counts, and avoids losing buffered pings on crash.
+
+### P3-4: Cold-Start Epoch & `ON_TRIP` Guard Set Hydration — **RESOLVED**
+- **Decision:** Use the fixed Redis key `routesync:epoch`. On cold start, if `routesync:epoch` is missing, set it to a new UUIDv4 (`SET ... NX`). Before `/readyz` returns `200`, load all `ON_TRIP` drivers from PostgreSQL (`drivers` table) into the Redis guard set (`drivers:on_trip`). On runtime epoch mismatch in Lua, trigger a singleflight rebuild (clear `drivers:geo`, `drivers:seen`, `drivers:last_ts`, `drivers:on_trip`; re-hydrate `ON_TRIP` from PostgreSQL; set a new UUIDv4 `routesync:epoch`) and retry the write once. See `ADR-028`.
+- **Rationale:** Ensures Redis loss/flush is detected immediately and busy drivers can never leak into `drivers:geo` after a restart or flush.
+
+### P3-5: Reconciler Behavior — **RESOLVED**
+- **Decision:** Runs every `RECONCILE_INTERVAL` (`10s`), started from `main` and stopped via the root context on shutdown. In each tick it evicts stale `drivers:seen` entries (older than `STALE_DRIVER_TTL`, `30s`) from `drivers:geo` and `drivers:seen` for non-`ON_TRIP` drivers, then scans PostgreSQL `AVAILABLE` drivers in batches of **500** ordered by `last_seen_at` (`NULLS FIRST`). Active drivers present in `drivers:geo` with a fresh `drivers:seen` score have their `last_seen_at` updated in PostgreSQL (no GPS coordinates ever written to PG). Drivers missing from `drivers:geo` whose `COALESCE(last_seen_at, updated_at)` is older than `STALE_DRIVER_TTL` (`30s`) are marked `OFFLINE` in PostgreSQL with `WHERE availability_status = 'AVAILABLE' AND active_trip_id IS NULL`. `ON_TRIP` drivers are never modified.
+- **Rationale:** Keeps PostgreSQL and Redis converged even after transient Redis failures or silent disconnects, bounds query size to 500 rows per batch, and guarantees concurrent trip assignments are never clobbered.
+
+### P3-6: Availability Toggle Redis Sync & Failure Policy — **RESOLVED**
+- **Decision:** `PUT /v1/drivers/:id/availability` commits PostgreSQL **first**, then updates Redis (`OFFLINE` removes from `drivers:geo`, `drivers:seen`, `drivers:on_trip`; `AVAILABLE` removes from `drivers:on_trip` and records server timestamp in `drivers:seen` without adding unlocated coordinates to `drivers:geo`). If the Redis update fails, return `503 Service Unavailable` with the standard error body (`REDIS_UNAVAILABLE`). The PostgreSQL change remains committed, the reconciler corrects drift, and retrying the request is safe and idempotent. See `ADR-027`.
+- **Rationale:** Preserves PostgreSQL as the sole source of truth without requiring distributed transactions, gives callers explicit visibility into degraded cache state, and makes retries safe.
+
+### P3-7: Per-Driver Rate Limiter Mounting & Eviction — **RESOLVED**
+- **Decision:** Mount the in-memory token-bucket rate limiter on `PUT /v1/drivers/location`, keyed by the authenticated driver ID (`claims.Subject`). Run a background eviction loop every **5 minutes** (removing entries idle > 10 minutes), stopped via the root context on shutdown.
+- **Rationale:** Isolates abusive or looping driver clients before touching Redis and keeps limiter memory bounded to active drivers.
+
+### P3-8: `pgxpool` Acquire Cap (`150 ms`) — **DEFERRED**
+- **Decision:** The proposed `150 ms` `pgxpool` acquire cap remains **DEFERRED** and is **not** implemented in Phase 3.
+- **Rationale:** No evidence of pool contention exists before matching load tests (Phases 4–6); premature acquire caps risk false `503`s during normal bursts.
+
+### P3-9: Redis Operation Timeout (`REDIS_OP_TIMEOUT`) — **RESOLVED**
+- **Decision:** Every Redis call uses a context timeout configured via `REDIS_OP_TIMEOUT` (default `50ms`, matching `architecture.md` §12).
+- **Rationale:** Prevents stalled Redis calls from pinning request goroutines or delaying shutdown, consistent with `DB_QUERY_TIMEOUT`.

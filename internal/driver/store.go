@@ -149,6 +149,160 @@ func (s *PostgresStore) SetAvailability(ctx context.Context, id uuid.UUID, statu
 	return Driver{}, ErrInvalidTransition
 }
 
+// AvailableDriverSummary holds the minimal fields needed by the stale-driver reconciler.
+type AvailableDriverSummary struct {
+	ID         uuid.UUID
+	LastSeenAt *time.Time
+	UpdatedAt  time.Time
+}
+
+// ListOnTripIDs returns the IDs of all drivers currently in ON_TRIP status.
+func (s *PostgresStore) ListOnTripIDs(ctx context.Context) ([]uuid.UUID, error) {
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		SELECT id
+		FROM drivers
+		WHERE availability_status = 'ON_TRIP'
+		ORDER BY id
+	`
+
+	rows, err := s.pool.Query(qctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list ON_TRIP drivers: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan ON_TRIP driver id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate ON_TRIP drivers: %w", err)
+	}
+	return ids, nil
+}
+
+// ListAvailableBatch returns up to limit AVAILABLE drivers ordered by last_seen_at ASC NULLS FIRST, id ASC.
+// When hasCursor is false it starts from the beginning; otherwise it resumes strictly after (afterLastSeen, afterID).
+func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, afterLastSeen *time.Time, afterID uuid.UUID, limit int) ([]AvailableDriverSummary, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	switch {
+	case !hasCursor:
+		const query = `
+			SELECT id, last_seen_at, updated_at
+			FROM drivers
+			WHERE availability_status = 'AVAILABLE'
+			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
+			LIMIT $1
+		`
+		rows, err = s.pool.Query(qctx, query, limit)
+	case afterLastSeen == nil:
+		const query = `
+			SELECT id, last_seen_at, updated_at
+			FROM drivers
+			WHERE availability_status = 'AVAILABLE'
+			  AND ((last_seen_at IS NULL AND id > $1) OR last_seen_at IS NOT NULL)
+			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
+			LIMIT $2
+		`
+		rows, err = s.pool.Query(qctx, query, afterID, limit)
+	default:
+		const query = `
+			SELECT id, last_seen_at, updated_at
+			FROM drivers
+			WHERE availability_status = 'AVAILABLE'
+			  AND (last_seen_at > $1 OR (last_seen_at = $1 AND id > $2))
+			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
+			LIMIT $3
+		`
+		rows, err = s.pool.Query(qctx, query, *afterLastSeen, afterID, limit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list AVAILABLE drivers batch: %w", err)
+	}
+	defer rows.Close()
+
+	var out []AvailableDriverSummary
+	for rows.Next() {
+		var item AvailableDriverSummary
+		if err := rows.Scan(&item.ID, &item.LastSeenAt, &item.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan AVAILABLE driver: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate AVAILABLE drivers batch: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateLastSeenBatch updates last_seen_at (never GPS coordinates) for drivers whose Redis heartbeat is newer.
+func (s *PostgresStore) UpdateLastSeenBatch(ctx context.Context, ids []uuid.UUID, seenAt []time.Time) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if len(ids) != len(seenAt) {
+		return fmt.Errorf("ids and seenAt length mismatch: %d != %d", len(ids), len(seenAt))
+	}
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		UPDATE drivers d
+		SET last_seen_at = u.seen_at
+		FROM unnest($1::uuid[], $2::timestamptz[]) AS u(id, seen_at)
+		WHERE d.id = u.id
+		  AND (d.last_seen_at IS NULL OR d.last_seen_at < u.seen_at)
+	`
+	if _, err := s.pool.Exec(qctx, query, ids, seenAt); err != nil {
+		return fmt.Errorf("update driver last_seen_at batch: %w", err)
+	}
+	return nil
+}
+
+// MarkStaleOffline transitions AVAILABLE drivers (with no active trip) to OFFLINE.
+// ON_TRIP drivers are never modified.
+func (s *PostgresStore) MarkStaleOffline(ctx context.Context, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		UPDATE drivers
+		SET availability_status = 'OFFLINE',
+		    version = version + 1,
+		    updated_at = NOW()
+		WHERE id = ANY($1::uuid[])
+		  AND availability_status = 'AVAILABLE'
+		  AND active_trip_id IS NULL
+	`
+	tag, err := s.pool.Exec(qctx, query, ids)
+	if err != nil {
+		return 0, fmt.Errorf("mark stale drivers OFFLINE: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 func scanDriver(row pgx.Row) (Driver, error) {
 	var d Driver
 	var status string

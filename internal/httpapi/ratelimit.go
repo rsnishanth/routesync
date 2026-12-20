@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -81,4 +82,50 @@ func (l *DriverRateLimiter) Middleware(keyFn func(*gin.Context) string) gin.Hand
 		}
 		c.Next()
 	}
+}
+
+// StartEviction periodically removes idle bucket entries unseen for more than maxIdle.
+// It stops cleanly when ctx is cancelled.
+func (l *DriverRateLimiter) StartEviction(ctx context.Context, interval, maxIdle time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	if maxIdle <= 0 {
+		maxIdle = 10 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			l.EvictIdle(maxIdle)
+		}
+	}
+}
+
+// EvictIdle removes bucket entries whose lastRefill is strictly older than maxIdle relative to now.
+func (l *DriverRateLimiter) EvictIdle(maxIdle time.Duration) int {
+	cutoff := l.now().Add(-maxIdle)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	removed := 0
+	for k, b := range l.buckets {
+		if b.lastRefill.Before(cutoff) {
+			delete(l.buckets, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+// Len returns the current number of tracked limiter buckets.
+func (l *DriverRateLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.buckets)
 }
