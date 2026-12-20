@@ -104,7 +104,7 @@ func (h *driverHandler) setAvailability(c *gin.Context) {
 		return
 	}
 
-	status := driver.AvailabilityStatus(strings.ToUpper(strings.TrimSpace(req.Status)))
+	status := driver.AvailabilityStatus(req.Status)
 	if status != driver.StatusAvailable && status != driver.StatusOffline {
 		writeError(c, http.StatusBadRequest, "INVALID_STATUS", "status must be AVAILABLE or OFFLINE")
 		return

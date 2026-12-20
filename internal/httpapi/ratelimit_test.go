@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func TestDriverRateLimiter_429UsesStandardErrorBody(t *testing.T) {
@@ -63,8 +64,11 @@ func TestDriverRateLimiter_429UsesStandardErrorBody(t *testing.T) {
 	if body.Error.Message == "" {
 		t.Errorf("expected non-empty error.message")
 	}
-	if body.Error.RequestID != "rl-req-429" {
-		t.Errorf("expected error.request_id=rl-req-429, got %q", body.Error.RequestID)
+	if body.Error.RequestID == "rl-req-429" {
+		t.Errorf("expected client X-Request-ID to be ignored")
+	}
+	if parsed, err := uuid.Parse(body.Error.RequestID); err != nil || parsed.Version() != 4 {
+		t.Errorf("expected server-generated UUIDv4 error.request_id, got %q (err=%v)", body.Error.RequestID, err)
 	}
 
 	// Advance clock by 500ms -> 1 token refills at 2 rps -> request allowed.

@@ -24,7 +24,7 @@
 
 ### OQ-5: Auto-Online on First Location Ping vs. Explicit Status Toggle — **RESOLVED**
 - **Question:** When a driver goes `OFFLINE` (explicitly or via stale timeout) and later resumes sending GPS pings, should they automatically become `AVAILABLE`, or must they call a status toggle endpoint?
-- **Decision:** **Explicit `AVAILABLE` / `OFFLINE` toggle** (`PATCH /v1/drivers/me/status`). Location pings **never** change a driver's status. Pings from `ON_TRIP` drivers update position only and never re-enter `drivers:geo`.
+- **Decision:** **Explicit `AVAILABLE` / `OFFLINE` toggle** (`PUT /v1/drivers/:id/availability`). Location pings **never** change a driver's status. Pings from `ON_TRIP` drivers update position only and never re-enter `drivers:geo`.
 
 ---
 
@@ -88,9 +88,18 @@ All items below are **RESOLVED** for Phase 2 and beyond (superseding earlier pla
 - **Rationale:** Accommodates 1–3 s client batching plus brief mobile catch-up bursts after reconnects without letting a malfunctioning client saturate Redis or the ingest queue.
 
 ### P2-4: Standard Error Body & Request ID Middleware — **RESOLVED**
-- **Decision:** All API errors use the JSON envelope `{"error":{"code":"<CODE>","message":"<text>","request_id":"<id>"}}`. Global middleware propagates an incoming `X-Request-ID` header or generates a UUIDv4, echoes `X-Request-ID` on every response, and injects it into error bodies and structured logs.
+- **Decision:** All API errors use the JSON envelope `{"error":{"code":"<CODE>","message":"<text>","request_id":"<id>"}}`. Global middleware **always generates a UUIDv4 server-side**, ignores any client-supplied `X-Request-ID` (never echoing it), sets `X-Request-ID` on every response, and injects it into error bodies and structured logs.
 - **Rationale:** Gives clients and operators a single predictable error contract and end-to-end correlation between HTTP responses and `log/slog` entries without adding distributed tracing infrastructure.
 
 ### P2-5: Separate Metrics Listener (`METRICS_PORT`) — **RESOLVED**
 - **Decision:** Serve `/metrics` on a separate HTTP listener configured by `METRICS_PORT` (default **`9090`**). Phase 2 adds only the config key and listener scaffold; actual Prometheus metrics are registered in a later phase.
 - **Rationale:** Keeps observability traffic isolated from the public API port (`HTTP_PORT`), making it trivial to restrict scraper access via network policy and preventing metric scrapes from competing with API routing.
+
+### P2-6: Driver Resource Access Policy & `admin` Role — **RESOLVED**
+- **Decision:** `admin` can create drivers and read/change any driver's availability. `driver` can read/change only their own (`sub == :id`). `rider` cannot access driver endpoints (`403 FORBIDDEN`). See `ADR-025`.
+
+### P2-7: Strict Uppercase Status Values — **RESOLVED**
+- **Decision:** `PUT /v1/drivers/:id/availability` requires exact uppercase `"AVAILABLE"` or `"OFFLINE"`. Any other value (including lowercase or whitespace-padded strings) returns `400 INVALID_STATUS`. See `ADR-026`.
+
+### P2-8: Database Timeout Config Keys — **RESOLVED**
+- **Decision:** Expose `DB_QUERY_TIMEOUT` (default `500ms`) and `DB_CONNECT_TIMEOUT` (default `5s`). The proposed `150ms` `pgxpool` acquire cap is deferred to the Phase 3 decision list.

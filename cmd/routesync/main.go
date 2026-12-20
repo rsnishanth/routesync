@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/rsnishanth/routesync/internal/auth"
 	"github.com/rsnishanth/routesync/internal/config"
 	"github.com/rsnishanth/routesync/internal/driver"
@@ -32,7 +34,8 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	logger := observability.NewLogger(os.Stdout, cfg.LogLevel)
+	instanceID := uuid.NewString()
+	logger := observability.NewLogger(os.Stdout, cfg.LogLevel, instanceID)
 
 	signer, err := auth.NewHMACSigner([]byte(cfg.AuthHMACSecret), auth.DefaultTokenTTL)
 	if err != nil {
@@ -44,7 +47,7 @@ func run() error {
 
 	pgPool, err := postgres.New(ctx, postgres.Config{
 		DSN:            cfg.PostgresDSN,
-		ConnectTimeout: 5 * time.Second,
+		ConnectTimeout: cfg.DBConnectTimeout,
 	})
 	if err != nil {
 		return fmt.Errorf("connect postgres: %w", err)

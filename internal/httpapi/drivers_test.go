@@ -126,16 +126,20 @@ func TestDriversAPI_AuthAndRoles(t *testing.T) {
 		assertStandardError(t, rec, http.StatusUnauthorized, "UNAUTHORIZED")
 	})
 
-	t.Run("rider token on POST /v1/drivers returns 403", func(t *testing.T) {
+	t.Run("rider token on POST /v1/drivers returns 403 and ignores client X-Request-ID", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/drivers", bytes.NewBufferString(`{"full_name":"A","vehicle_plate":"KA01"}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+riderToken)
-		req.Header.Set("X-Request-ID", "req-custom-1")
+		req.Header.Set("X-Request-ID", "client-supplied-id")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		assertStandardError(t, rec, http.StatusForbidden, "FORBIDDEN")
-		if rec.Header().Get("X-Request-ID") != "req-custom-1" {
-			t.Errorf("expected propagated X-Request-ID, got %q", rec.Header().Get("X-Request-ID"))
+		gotReqID := rec.Header().Get("X-Request-ID")
+		if gotReqID == "client-supplied-id" {
+			t.Errorf("expected client X-Request-ID to be ignored")
+		}
+		if parsed, err := uuid.Parse(gotReqID); err != nil || parsed.Version() != 4 {
+			t.Errorf("expected server-generated UUIDv4 X-Request-ID, got %q (err=%v)", gotReqID, err)
 		}
 	})
 
@@ -208,4 +212,21 @@ func TestDriversAPI_OnTripConflict(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	assertStandardError(t, rec, http.StatusConflict, "DRIVER_ON_TRIP")
+}
+
+func TestDriversAPI_StatusMustBeExactUppercase(t *testing.T) {
+	router, store, signer := newDriverTestRouter(t)
+	created, _ := store.Create(context.Background(), driver.CreateParams{FullName: "Case Test", VehiclePlate: "KA03EF9012"})
+	adminToken, _ := signer.Sign("admin-1", auth.RoleAdmin)
+
+	for _, bad := range []string{`{"status":"available"}`, `{"status":"offline"}`, `{"status":" AVAILABLE "}`, `{"status":"Available"}`} {
+		t.Run(bad, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/v1/drivers/"+created.ID.String()+"/availability", bytes.NewBufferString(bad))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			assertStandardError(t, rec, http.StatusBadRequest, "INVALID_STATUS")
+		})
+	}
 }

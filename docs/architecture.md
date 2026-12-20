@@ -24,6 +24,7 @@
 15. [Per-Driver Location Rate Limiting](#15-per-driver-location-rate-limiting)
 16. [Graceful Shutdown](#16-graceful-shutdown)
 17. [Structured Logging & Prometheus Metrics](#17-structured-logging--prometheus-metrics)
+18. [API, Access Policy & Canonical Error Codes](#18-api-access-policy--canonical-error-codes)
 
 ---
 
@@ -161,7 +162,7 @@ flowchart TB
 | **Matching Engine** | Queries Redis for nearest fresh `AVAILABLE` candidates (`5 km`, then `10 km`), executes the single atomic Postgres claim tx + `idempotency_keys` insert, updates Redis `ON_TRIP` best-effort, triggers offer timer semantics via `offer_expires_at`. | Redis, PostgreSQL |
 | **Trip & Offer Lifecycle Service** | Enforces allowed state transitions via SQL `WHERE` clauses, optimistic version checks, atomic driver release on `COMPLETED`/`CANCELLED`/decline/timeout, appends `trip_events`. | PostgreSQL, Redis |
 | **Outbox Dispatcher** | Polls `trip_events WHERE dispatched_at IS NULL` in small batches (50 ms tick + post-commit nudge channel), pushes events to WS Hub, marks `dispatched_at = NOW()`. | PostgreSQL, WS Hub |
-| **Background Workers** | **(1) Stale-Driver Reconciler** (5 s): removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in PG so both stores cannot drift. **(2) Offer Timeout Reaper** (5 s): transitions `MATCHED` trips past `offer_expires_at` (30 s) back to `REQUESTED` and re-matches (or `NO_DRIVER_FOUND`). **(3) Epoch Rebuild Coordinator**: triggered on missing/changed `routesync:epoch`; clears untrusted geo data, re-hydrates `ON_TRIP` guards from PG, and rebuilds `drivers:geo` from fresh pings only. | Redis, PostgreSQL, Matcher |
+| **Background Workers** | **(1) Stale-Driver Reconciler** (10 s): removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in PG so both stores cannot drift. **(2) Offer Timeout Reaper** (5 s): transitions `MATCHED` trips past `offer_expires_at` (30 s) back to `REQUESTED` and re-matches (or `NO_DRIVER_FOUND`). **(3) Epoch Rebuild Coordinator**: triggered on missing/changed `routesync:epoch`; clears untrusted geo data, re-hydrates `ON_TRIP` guards from PG, and rebuilds `drivers:geo` from fresh pings only. | Redis, PostgreSQL, Matcher |
 
 ### 2.3 Horizontal Scaling Path (v1 → v2 → v3)
 
@@ -483,7 +484,7 @@ When a driver is matched, the trip enters **`MATCHED`** (offer pending) with `of
    - First check `GET routesync:epoch` matches `expected_epoch`; if missing or changed, trigger epoch rebuild (Section 14) and return `503 Service Unavailable`.
    - Execute `GEOSEARCH drivers:geo FROMLONLAT $lon $lat BYRADIUS $r km ASC COUNT 25 WITHDIST` (straight-line / haversine).
    - Skip any `driver_id` in `excluded_driver_ids`.
-   - Read `ZSCORE drivers:heartbeat $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 15,000 ms), **lazily remove** from `drivers:geo` and `drivers:heartbeat` and skip.
+   - Read `ZSCORE drivers:heartbeat $driver_id`; if missing or `< server_now_ms - stale_ttl_ms` (default 30,000 ms), **lazily remove** from `drivers:geo` and `drivers:heartbeat` and skip.
    - Return up to 25 fresh `(driver_id, distance_m)` pairs nearest-first.
 3. **Atomic claim (PostgreSQL single-statement CTE):**  
    Pass ordered candidate UUIDs `$candidate_ids`, parallel distances `$distances_m`, and trip/idempotency metadata into **one SQL round-trip** (initial match shown; re-match variant uses `UPDATE trips ... WHERE id = $trip_id AND status = 'REQUESTED' AND version = $expected_version` instead of `INSERT`):
@@ -616,7 +617,7 @@ SELECT * FROM inserted_trip;
   - Reject out-of-bounds coordinates (`lat ∉ [-90, 90]`, `lon ∉ [-180, 180]`) with `400 Bad Request`.
   - Reject timestamps > 30 s in the future or > 60 s in the past relative to server clock.
   - Always store **`server_now_ms`** as the freshness score in `drivers:heartbeat`.
-- **Status invariant:** Location pings **never** change a driver's `AVAILABLE`/`OFFLINE`/`ON_TRIP` status. Drivers must explicitly call `PATCH /v1/drivers/me/status`.
+- **Status invariant:** Location pings **never** change a driver's `AVAILABLE`/`OFFLINE`/`ON_TRIP` status. Drivers (or admins) must explicitly call `PUT /v1/drivers/:id/availability`.
 
 ### 5.2 Micro-Batching & Load Shedding
 
@@ -676,9 +677,9 @@ When `status == 'ON_TRIP'` and `rider_id ~= ''`, the worker forwards the coordin
 
 ### 5.4 Stale-Driver Eviction (Two-Layer Defense)
 
-Configurable threshold: **`STALE_DRIVER_TTL = 15s`** (5× the max 3 s client batch interval).
+Configurable threshold: **`STALE_DRIVER_TTL = 30s`** (with `RECONCILE_INTERVAL = 10s`, per Phase 2 Addendum `ADR-020`).
 
-1. **Layer 1 — Background Stale-Driver Reconciliation (every 5 s):** Removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in **both Redis and PostgreSQL** (guarded so `ON_TRIP` drivers are never modified; see full details in Section 13).
+1. **Layer 1 — Background Stale-Driver Reconciliation (every 10 s):** Removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in **both Redis and PostgreSQL** (guarded so `ON_TRIP` drivers are never modified; see full details in Section 13).
 2. **Layer 2 — Lazy Read-Time Filter (inside matching Lua):** Drops expired candidates from `GEOSEARCH` results immediately and removes them from `drivers:geo`, even if the background reconciler is delayed.
 
 ---
@@ -934,12 +935,13 @@ WHERE dispatched_at IS NULL;
 
 | Phase | Milestone | Deliverables | Exit Criteria |
 | :--- | :--- | :--- | :--- |
-| **Phase 1: Foundation** | Repo, infra, auth & observability | Go/Gin skeleton, `docker-compose.yml` with CPU/RAM limits, migrations (incl. `idempotency_keys`), HMAC 15 min `TokenVerifier`, timeouts, structured logger, `/healthz`, `/readyz`, `/metrics`, graceful shutdown skeleton. | Clean `docker compose up`, migrations apply idempotently, `/readyz` reflects PG/Redis health. |
-| **Phase 2: Location Pipeline** | Ingestion, rate limit & epoch | Client-batched `PUT /v1/drivers/location`, `PATCH /v1/drivers/me/status`, per-driver rate limiter, bounded coalescing batcher with `503` load shedding, Lua script with `routesync:epoch` check + rebuild coordinator, 5 s stale-driver reconciler (Redis + PG). | **T1** & **T7** pass; `ON_TRIP` leak prevention & rate limit verified by unit/integration tests. |
-| **Phase 3: Matching, Offers & Idempotency** | Zero-double-book core | `5 km → 10 km` Redis lookup Lua, single-CTE `SKIP LOCKED` claim + `idempotency_keys` stored responses, `409 NO_DRIVER_FOUND`, full trip REST endpoints (`accept`, `decline`, `start`, `complete`, `cancel`), 30 s offer-timeout reaper. | **T3a**, **T3b**, **T3c** pass all 5 SQL invariants with **0 rows**; illegal state transitions return `409`. |
-| **Phase 4: WebSocket & Outbox** | Live real-time push | `POST /v1/ws/ticket` + `GETDEL`, `coder/websocket` gateway, `Hub` with safe `connID` unregister, priority drop policy, 25 s Ping / 60 s timeout, `trip_events` outbox dispatcher, throttled ≤ 1 Hz `ON_TRIP` push, `GET /v1/trips/active`, close frame `1001` on shutdown. | **T4** passes 500-client soak & ticket replay test; stalled clients isolated. |
-| **Phase 5: Verification & Chaos** | Hardening & benchmarks | Full **T1–T7** suite, recorded benchmark report (steady-state p50/p95/p99 + 5,000-burst report + Compose limits), `SIGKILL` crash drill (**T3d**), Redis `FLUSHALL`/epoch drill (**T5**), graceful shutdown drill (**T6**). | Reproducible report committed; all 5 SQL invariants return 0 rows after every test. |
-| **Phase 6: Horizontal Scale (Post-v1)** | Multi-instance readiness | Redis Pub/Sub WS fan-out, PG advisory locks for single-shot reapers, PgBouncer config, Compose profile with 2+ Go instances behind LB. | **T3a** + **T4** pass across 2+ instances with zero changes to matching/schema. |
+| **Phase 1: Skeleton & Health** | Repo, infra & health | Go/Gin skeleton, `docker-compose.yml` with CPU/RAM limits (Postgres 16, Redis 7), config/env loader, `log/slog` JSON logger, `/healthz`, `/readyz`, graceful shutdown. | Clean `docker compose up`, both deps healthy, `/healthz` 200, `/readyz` 200/503. |
+| **Phase 2: Schema & Driver Registry** | Schema, auth & drivers | `golang-migrate` SQL schema (`riders`, `drivers`, `trips`, `idempotency_keys`, `trip_events`), driver CRUD & conditional availability (`POST /v1/drivers`, `GET /v1/drivers/:id`, `PUT /v1/drivers/:id/availability`), HMAC 15 min `TokenVerifier`, server-generated `X-Request-ID`, standard error body, `:9090/metrics` scaffold, rate limiter unit-tested (unmounted). | `make migrate` idempotent, unit + integration tests pass, `uq_trips_active_driver` rejects double active trips. |
+| **Phase 3: Location Pipeline** | Ingestion, rate limit & epoch | Client-batched `PUT /v1/drivers/location`, mount per-driver rate limiter **with 5 min idle-entry eviction**, bounded coalescing batcher with `503` load shedding, Lua script with `routesync:epoch` check + rebuild coordinator, 10 s stale-driver reconciler (`STALE_DRIVER_TTL=30s`), finalize `pgxpool` 150 ms acquire cap decision. | **T1** & **T7** pass; `ON_TRIP` leak prevention & rate limit verified. |
+| **Phase 4: Matching & Trips** | Zero-double-book core | `5 km → 10 km` Redis lookup Lua, single-CTE `SKIP LOCKED` claim + `idempotency_keys` stored responses, `409 NO_DRIVER_FOUND`, trip REST endpoints (`accept`, `decline`, `start`, `complete`, `cancel`), 30 s offer-timeout reaper. | **T3a**, **T3b**, **T3c** pass all 5 SQL invariants with **0 rows**; illegal state transitions return `409`. |
+| **Phase 5: WebSocket & Outbox** | Live real-time push | `POST /v1/ws/ticket` + `GETDEL`, `coder/websocket` gateway, `Hub` with safe `connID` unregister, priority drop policy, 25 s Ping / 60 s timeout, `trip_events` outbox dispatcher, throttled ≤ 1 Hz `ON_TRIP` push, `GET /v1/trips/active`, close frame `1001` on shutdown. | **T4** passes 500-client soak & ticket replay test; stalled clients isolated. |
+| **Phase 6: Verification & Chaos** | Hardening & benchmarks | Full **T1–T7** suite, recorded benchmark report (steady-state p50/p95/p99 + 5,000-burst report + Compose limits), `SIGKILL` crash drill (**T3d**), Redis `FLUSHALL`/epoch drill (**T5**), graceful shutdown drill (**T6**), Prometheus metrics registration on `:9090`. | Reproducible report committed; all 5 SQL invariants return 0 rows after every test. |
+| **Phase 7: Horizontal Scale (Post-v1)** | Multi-instance readiness | Redis Pub/Sub WS fan-out, PG advisory locks for single-shot reapers, PgBouncer config, Compose profile with 2+ Go instances behind LB. | **T3a** + **T4** pass across 2+ instances with zero changes to matching/schema. |
 
 ---
 
@@ -966,7 +968,9 @@ Every Redis and PostgreSQL call receives the **derived HTTP request `context.Con
 | Global HTTP request middleware | `2 s` (`http.Server` ReadHeaderTimeout `5 s`, WriteTimeout `10 s`, IdleTimeout `60 s`) | `504 Gateway Timeout` or `503 Service Unavailable` |
 | `POST /v1/trips` end-to-end match budget | `500 ms` | `503 Service Unavailable` + `Retry-After: 1` (never silently dropped) |
 | Redis `GEOSEARCH` / Lua / `GETDEL` | `50 ms` (pool dial `500 ms`, read/write `100 ms`) | Fail fast; matching returns `503` |
-| PostgreSQL `pgxpool` acquire | `150 ms` (hard cap — prevents queue pile-up) | Immediate `503 Service Unavailable` (load shedding) |
+| PostgreSQL startup connect (`DB_CONNECT_TIMEOUT`) | `5 s` (default, configurable) | Fail startup with clear error |
+| PostgreSQL general query (`DB_QUERY_TIMEOUT`) | `500 ms` (default, configurable) | Roll back / fail request cleanly |
+| PostgreSQL `pgxpool` acquire | **TBD — deferred to Phase 3 decision list** *(prior `150 ms` proposal not yet finalized)* | `503 Service Unavailable` when decided |
 | PostgreSQL match claim CTE | `250 ms` (`statement_timeout = '300ms'` per tx) | Roll back cleanly; return `503` |
 | PostgreSQL trip transition tx | `500 ms` | Roll back cleanly; return `503` |
 | Background workers (outbox, reconciler, reaper) | `5 s` per tick (derived from service root shutdown context) | Log timeout, release locks, retry next tick |
@@ -980,9 +984,9 @@ Load shedding additionally rejects incoming `POST /v1/trips` requests with `503 
 
 Because Redis holds live heartbeats while PostgreSQL holds authoritative `availability_status`, the two stores could drift if a driver disconnects abruptly or a Redis eviction completes without updating Postgres.
 
-- **Schedule:** Every **5 seconds**, single background worker (guarded by PG advisory lock in v2).
+- **Schedule:** Every **10 seconds** (`RECONCILE_INTERVAL`), single background worker (guarded by PG advisory lock in v2).
 - **Procedure:**
-  1. Query Redis `ZRANGEBYSCORE drivers:heartbeat -inf (server_now_ms - 15000) LIMIT 0 500`.
+  1. Query Redis `ZRANGEBYSCORE drivers:heartbeat -inf (server_now_ms - 30000) LIMIT 0 500` (`STALE_DRIVER_TTL = 30s`).
   2. For each stale `driver_id`:
      - Remove from `drivers:geo` and `drivers:heartbeat`.
      - If Redis `status == 'AVAILABLE'`: set Redis `status = 'OFFLINE'` and execute guarded Postgres update:
@@ -998,8 +1002,8 @@ Because Redis holds live heartbeats while PostgreSQL holds authoritative `availa
        ```
        *(If a matcher claimed the driver concurrently, 0 rows update — `ON_TRIP` is never clobbered.)*
      - If Redis `status == 'ON_TRIP'`: **do NOT change DB status or cancel the trip**. Emit a rate-limited `trip.driver_stale` WS warning to the rider.
-  3. **Drift backstop (every 30 s):** Scan `drivers WHERE availability_status = 'AVAILABLE'` in small batches and verify each ID has a valid score in `drivers:heartbeat` ≥ `now - 15s`. Any `AVAILABLE` PG driver missing from Redis entirely (e.g., evicted during a transient failure or Redis restart) is marked `OFFLINE` in PG so both stores converge.
-- **Recovery rule:** Because location pings never change status, a reconciled `OFFLINE` driver must explicitly toggle `PATCH /v1/drivers/me/status` (`AVAILABLE`) when returning online.
+  3. **Drift backstop (every 30 s):** Scan `drivers WHERE availability_status = 'AVAILABLE'` in small batches and verify each ID has a valid score in `drivers:heartbeat` ≥ `now - 30s`. Any `AVAILABLE` PG driver missing from Redis entirely (e.g., evicted during a transient failure or Redis restart) is marked `OFFLINE` in PG so both stores converge.
+- **Recovery rule:** Because location pings never change status, a reconciled `OFFLINE` driver must explicitly toggle `PUT /v1/drivers/:id/availability` (`AVAILABLE`) when returning online.
 
 ---
 
@@ -1025,8 +1029,8 @@ Because Redis holds live heartbeats while PostgreSQL holds authoritative `availa
 - **Algorithm:** Per-`driver_id` **token bucket** in Go memory (keyed by authenticated `driver_id`, never spoofable from payload).
 - **Default limits (tuned for 1–3 s client batching):**
   - Sustained refill rate: **2 requests/sec per driver** (6× headroom over 3 s batches, 2× over 1 s batches).
-  - Burst capacity: **4 requests**.
-  - Idle limiter entries evicted periodically (e.g., every 5 min if unseen > 10 min) so memory stays bounded to active drivers.
+  - Burst capacity: **5 requests** (`LOCATION_RATE_LIMIT_BURST=5`).
+  - Idle limiter entries evicted periodically (Phase 3 item: evict every 5 min if unseen > 10 min) so memory stays bounded to active drivers.
 - **Behavior when exceeded:** Immediately reject with **`429 Too Many Requests`** + `Retry-After: 1`, increment `routesync_location_rate_limited_total`, and skip enqueue.
 - **Global overload:** Separate from per-driver limits, if `ingestor.queue` is full, return `503 Service Unavailable`.
 
@@ -1077,3 +1081,37 @@ On receiving `SIGINT` or `SIGTERM`, the service executes a deterministic ordered
 | `routesync_idempotency_replays_total` | Counter | `status` (`201`\|`409`\|`422`) | Tracks client retry replay volume. |
 | `routesync_pgxpool_*` | Gauge / Counter | — | Acquired, idle, empty-acquire count, acquire wait duration. |
 | Go runtime metrics | Standard | — | Goroutines, heap allocation, GC pause quantiles. |
+
+---
+
+## 18. API, Access Policy & Canonical Error Codes
+
+### 18.1 Role Model & Access Policy
+
+Tokens carry `role` ∈ {`rider`, `driver`, `admin`} and `sub` (subject identifier), signed with HMAC-SHA256 (15 min expiry; `TokenVerifier` interface allows drop-in JWT replacement).
+
+| Resource / Action | `admin` | `driver` | `rider` |
+| :--- | :--- | :--- | :--- |
+| Create driver (`POST /v1/drivers`) | Allowed | `403 FORBIDDEN` | `403 FORBIDDEN` |
+| Read driver (`GET /v1/drivers/:id`) | Any driver | Own ID only (`sub == :id`); else `403` | `403 FORBIDDEN` |
+| Change driver availability (`PUT /v1/drivers/:id/availability`) | Any driver | Own ID only (`sub == :id`); else `403` | `403 FORBIDDEN` |
+
+- `X-Request-ID` is **always generated server-side as UUIDv4**; any client-supplied `X-Request-ID` is ignored and never echoed.
+- Availability `status` must be **exact uppercase** `"AVAILABLE"` or `"OFFLINE"`; any other value (including lowercase or padded whitespace) returns `400 INVALID_STATUS`.
+
+### 18.2 Phase 2 Endpoints
+
+| Method | Path | Allowed Roles | Success | Error Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/healthz` | Public | `200 OK` | — |
+| `GET` | `/readyz` | Public | `200 OK` | `503` (dependency body) |
+| `POST` | `/v1/drivers` | `admin` | `201 Created` | `400 INVALID_REQUEST`, `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `409 VEHICLE_PLATE_EXISTS`, `500 INTERNAL_ERROR` |
+| `GET` | `/v1/drivers/:id` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `500 INTERNAL_ERROR` |
+| `PUT` | `/v1/drivers/:id/availability` | `admin`, `driver` (own ID) | `200 OK` | `400 INVALID_DRIVER_ID`, `400 INVALID_REQUEST`, `400 INVALID_STATUS`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 DRIVER_NOT_FOUND`, `409 DRIVER_ON_TRIP`, `500 INTERNAL_ERROR` |
+
+### 18.3 Canonical Error Codes
+
+All error responses use `{"error":{"code":"<CODE>","message":"<text>","request_id":"<uuidv4>"}}`.
+
+- **Implemented in Phase 2:** `UNAUTHORIZED`, `FORBIDDEN`, `INVALID_REQUEST`, `VALIDATION_ERROR`, `VEHICLE_PLATE_EXISTS`, `DRIVER_NOT_FOUND`, `DRIVER_ON_TRIP`, `INVALID_STATUS`, `INVALID_DRIVER_ID`, `RATE_LIMITED` (middleware ready for Phase 3), `INTERNAL_ERROR`.
+- **Planned for Phase 4 (Matching & Trips):** `NO_DRIVER_FOUND`, `ACTIVE_TRIP_EXISTS`, `IDEMPOTENCY_KEY_REUSED`.

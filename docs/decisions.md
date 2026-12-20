@@ -226,7 +226,7 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 
 - **Status:** Accepted
 - **Context:** A buggy mobile retry loop or abusive driver client sending 100+ batches/sec can starve Redis and fill the bounded ingest queue for legitimate drivers.
-- **Decision:** Enforce an in-memory **token bucket keyed by authenticated `driver_id`** on `PUT /v1/drivers/location` (default: 2 requests/sec sustained, burst 4 — ample headroom for 1–3 s client batching). Excess requests return `429 Too Many Requests` + `Retry-After: 1` immediately before touching the ingest queue or Redis. Idle entries are evicted every 5 minutes.
+- **Decision:** Enforce an in-memory **token bucket keyed by authenticated `driver_id`** on `PUT /v1/drivers/location` (default: 2 requests/sec sustained, burst 5 — ample headroom for 1–3 s client batching). Excess requests return `429 Too Many Requests` + `Retry-After: 1` immediately before touching the ingest queue or Redis. Idle entries are evicted every 5 minutes (Phase 3 item).
 - **Alternatives Considered:**
   - *Global rate limit only:* Rejected. One runaway client can consume the entire global quota and degrade all other drivers.
   - *Redis-backed distributed rate limiter:* Rejected for v1 single-instance simplicity (adds an extra Redis round-trip per ping). Move to edge LB / Redis sliding window in v2 if needed.
@@ -339,7 +339,7 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 
 - **Status:** Accepted (Phase 2 Addendum)
 - **Context:** Consistent client error handling and log correlation require a uniform error payload and per-request identifier across all endpoints.
-- **Decision:** Return all API errors as `{"error":{"code":"<CODE>","message":"<text>","request_id":"<id>"}}`. Add Gin middleware that reads or generates `X-Request-ID` (UUIDv4), echoes it in response headers, and stores it in request context for error responses and logs.
+- **Decision:** Return all API errors as `{"error":{"code":"<CODE>","message":"<text>","request_id":"<id>"}}`. Add Gin middleware that **always generates a fresh UUIDv4 server-side** for `X-Request-ID`, ignores any client-supplied `X-Request-ID` header (never echoing untrusted input), sets `X-Request-ID` on every response, and stores it in request context for error responses and structured logs.
 - **Alternatives Considered:**
   - *Ad-hoc `gin.H{"error": "..."}` strings:* Rejected. Harder for clients to branch on error codes reliably and lacks request correlation.
 - **Consequences:**
@@ -373,3 +373,33 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 - **Consequences:**
   - **+** Reproducible, cross-platform `make migrate` using only Go; idempotent (`ErrNoChange` treated as success).
   - **−** Adds `github.com/golang-migrate/migrate/v4` to `go.mod`.
+
+---
+
+## ADR-025: Driver Resource Access Policy & `admin` Role
+
+- **Status:** Accepted
+- **Context:** Phase 2 introduces `POST /v1/drivers`, `GET /v1/drivers/:id`, and `PUT /v1/drivers/:id/availability`, which require explicit role boundaries beyond rider/driver.
+- **Decision:** Define three roles (`rider`, `driver`, `admin`):
+  - **`admin`:** Can create drivers and read or change any driver's availability.
+  - **`driver`:** Can read and change availability for **their own ID only** (`claims.Subject == :id`); accessing another driver's ID returns `403 FORBIDDEN`.
+  - **`rider`:** Cannot access any driver endpoint (`403 FORBIDDEN`).
+- **Alternatives Considered:**
+  - *Allowing any driver to create or read any other driver:* Rejected. Breaks least privilege and leaks driver records across accounts.
+  - *Driver self-service-only status route:* Replaced with `PUT /v1/drivers/:id/availability` so admins can manage any driver using the same endpoint.
+- **Consequences:**
+  - **+** Clear least-privilege authorization boundary aligned with the HMAC/JWT `TokenVerifier` model.
+  - **−** Automated setup scripts and tests need an `admin`-role token to seed drivers via HTTP.
+
+---
+
+## ADR-026: Strict Uppercase Driver Availability Status Values
+
+- **Status:** Accepted
+- **Context:** Silently normalizing lowercase or padded values (e.g., `" available "`) hides client contract bugs and diverges from the database `CHECK` constraint (`'OFFLINE'`, `'AVAILABLE'`, `'ON_TRIP'`).
+- **Decision:** Require **exact uppercase** `"AVAILABLE"` or `"OFFLINE"` in `PUT /v1/drivers/:id/availability`. Any other value (including lowercase, mixed case, or whitespace-padded strings) is rejected with `400 INVALID_STATUS` using the standard error body.
+- **Alternatives Considered:**
+  - *`strings.ToUpper(strings.TrimSpace(...))` normalization:* Rejected. Masks malformed client payloads and creates inconsistency across API layers.
+- **Consequences:**
+  - **+** Exact match between API validation and PostgreSQL `CHECK` constraint vocabulary.
+  - **−** Clients sending lowercase strings immediately receive `400 INVALID_STATUS`.

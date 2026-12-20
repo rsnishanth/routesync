@@ -63,6 +63,9 @@ func TestLoadFrom_Defaults(t *testing.T) {
 	if cfg.DBQueryTimeout != 500*time.Millisecond {
 		t.Errorf("expected DBQueryTimeout 500ms, got %s", cfg.DBQueryTimeout)
 	}
+	if cfg.DBConnectTimeout != 5*time.Second {
+		t.Errorf("expected DBConnectTimeout 5s, got %s", cfg.DBConnectTimeout)
+	}
 }
 
 func TestLoadFrom_CustomValues(t *testing.T) {
@@ -76,6 +79,7 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	env["LOCATION_RATE_LIMIT_RPS"] = "4"
 	env["LOCATION_RATE_LIMIT_BURST"] = "10"
 	env["DB_QUERY_TIMEOUT"] = "750ms"
+	env["DB_CONNECT_TIMEOUT"] = "8s"
 
 	cfg, err := config.LoadFrom(mapLookup(env))
 	if err != nil {
@@ -108,6 +112,9 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	}
 	if cfg.DBQueryTimeout != 750*time.Millisecond {
 		t.Errorf("expected DBQueryTimeout 750ms, got %s", cfg.DBQueryTimeout)
+	}
+	if cfg.DBConnectTimeout != 8*time.Second {
+		t.Errorf("expected DBConnectTimeout 8s, got %s", cfg.DBConnectTimeout)
 	}
 }
 
@@ -178,6 +185,7 @@ func TestLoadFrom_InvalidValues(t *testing.T) {
 		{name: "invalid LOCATION_RATE_LIMIT_RPS", key: "LOCATION_RATE_LIMIT_RPS", value: "0", wantContain: "LOCATION_RATE_LIMIT_RPS"},
 		{name: "invalid LOCATION_RATE_LIMIT_BURST", key: "LOCATION_RATE_LIMIT_BURST", value: "-1", wantContain: "LOCATION_RATE_LIMIT_BURST"},
 		{name: "invalid DB_QUERY_TIMEOUT", key: "DB_QUERY_TIMEOUT", value: "-1ms", wantContain: "DB_QUERY_TIMEOUT"},
+		{name: "invalid DB_CONNECT_TIMEOUT", key: "DB_CONNECT_TIMEOUT", value: "0s", wantContain: "DB_CONNECT_TIMEOUT"},
 		{name: "invalid LOG_LEVEL", key: "LOG_LEVEL", value: "verbose", wantContain: "LOG_LEVEL"},
 	}
 

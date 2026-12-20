@@ -20,6 +20,18 @@ func main() {
 }
 
 func run() error {
+	direction := "up"
+	if len(os.Args) > 1 {
+		direction = strings.ToLower(os.Args[1])
+	}
+
+	if direction != "up" && direction != "down" {
+		return fmt.Errorf("unknown direction %q (expected up, or down for local development only with APP_ENV=development)", direction)
+	}
+	if direction == "down" && os.Getenv("APP_ENV") != "development" {
+		return errors.New("migrate down is for local development only; set APP_ENV=development to run it")
+	}
+
 	dsn := strings.TrimSpace(os.Getenv("POSTGRES_DSN"))
 	if dsn == "" {
 		return errors.New("POSTGRES_DSN is required")
@@ -37,11 +49,6 @@ func run() error {
 	defer func() {
 		_, _ = m.Close()
 	}()
-
-	direction := "up"
-	if len(os.Args) > 1 {
-		direction = strings.ToLower(os.Args[1])
-	}
 
 	switch direction {
 	case "up":
@@ -64,8 +71,6 @@ func run() error {
 		} else {
 			fmt.Println("migrations: applied down")
 		}
-	default:
-		return fmt.Errorf("unknown direction %q (expected up or down)", direction)
 	}
 
 	return nil

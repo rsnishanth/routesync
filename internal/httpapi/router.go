@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
@@ -8,6 +9,8 @@ import (
 
 	"github.com/rsnishanth/routesync/internal/auth"
 )
+
+const defaultRequestTimeout = 2 * time.Second
 
 // RouterDeps holds explicit dependencies for constructing the Gin router.
 type RouterDeps struct {
@@ -24,6 +27,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(requestIDMiddleware())
+	r.Use(requestTimeoutMiddleware(defaultRequestTimeout))
 	r.Use(requestLogger(deps.Logger))
 
 	h := &healthHandler{
@@ -50,6 +54,15 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	}
 
 	return r
+}
+
+func requestTimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
 }
 
 func requestLogger(logger *slog.Logger) gin.HandlerFunc {

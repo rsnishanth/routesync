@@ -22,6 +22,7 @@ const (
 	defaultLocationRateLimitRPS   = 2
 	defaultLocationRateLimitBurst = 5
 	defaultDBQueryTimeout         = 500 * time.Millisecond
+	defaultDBConnectTimeout       = 5 * time.Second
 	minAuthHMACSecretBytes        = 32
 )
 
@@ -39,6 +40,7 @@ type Config struct {
 	LocationRateLimitRPS   int
 	LocationRateLimitBurst int
 	DBQueryTimeout         time.Duration
+	DBConnectTimeout       time.Duration
 }
 
 // HTTPAddr returns the main API listen address formatted for http.Server.
@@ -120,6 +122,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	dbConnectTimeout, err := parseDuration(lookup, "DB_CONNECT_TIMEOUT", defaultDBConnectTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -137,6 +144,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		LocationRateLimitRPS:   rateLimitRPS,
 		LocationRateLimitBurst: rateLimitBurst,
 		DBQueryTimeout:         dbQueryTimeout,
+		DBConnectTimeout:       dbConnectTimeout,
 	}, nil
 }
 
