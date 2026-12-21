@@ -12,6 +12,7 @@ import (
 
 	"github.com/rsnishanth/routesync/internal/auth"
 	"github.com/rsnishanth/routesync/internal/driver"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 )
 
 // DriverStore abstracts driver persistence for handlers and tests.
@@ -64,6 +65,10 @@ func (h *driverHandler) createDriver(c *gin.Context) {
 			writeError(c, http.StatusConflict, "VEHICLE_PLATE_EXISTS", "a driver with that vehicle plate already exists")
 			return
 		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
+			return
+		}
 		h.logger.Error("create driver failed", "request_id", getRequestID(c), "error", err)
 		writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to create driver")
 		return
@@ -85,6 +90,10 @@ func (h *driverHandler) getDriver(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, driver.ErrNotFound) {
 			writeError(c, http.StatusNotFound, "DRIVER_NOT_FOUND", "driver not found")
+			return
+		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
 			return
 		}
 		h.logger.Error("get driver failed", "request_id", getRequestID(c), "driver_id", id.String(), "error", err)
@@ -125,6 +134,8 @@ func (h *driverHandler) setAvailability(c *gin.Context) {
 			writeError(c, http.StatusConflict, "DRIVER_ON_TRIP", "cannot change availability while driver is ON_TRIP")
 		case errors.Is(err, driver.ErrInvalidStatus):
 			writeError(c, http.StatusBadRequest, "INVALID_STATUS", "status must be AVAILABLE or OFFLINE")
+		case errors.Is(err, postgres.ErrPoolAcquireTimeout):
+			writePoolTimeoutError(c)
 		default:
 			h.logger.Error("set availability failed", "request_id", getRequestID(c), "driver_id", id.String(), "error", err)
 			writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to update driver availability")

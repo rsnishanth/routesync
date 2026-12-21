@@ -72,6 +72,9 @@ func TestLoadFrom_Defaults(t *testing.T) {
 	if cfg.DBConnectTimeout != 5*time.Second {
 		t.Errorf("expected DBConnectTimeout 5s, got %s", cfg.DBConnectTimeout)
 	}
+	if cfg.PoolAcquireTimeout != 150*time.Millisecond {
+		t.Errorf("expected PoolAcquireTimeout 150ms, got %s", cfg.PoolAcquireTimeout)
+	}
 	if cfg.MatchRadiusKM != 5 {
 		t.Errorf("expected MatchRadiusKM 5, got %v", cfg.MatchRadiusKM)
 	}
@@ -130,6 +133,7 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	env["REDIS_OP_TIMEOUT"] = "75ms"
 	env["DB_QUERY_TIMEOUT"] = "750ms"
 	env["DB_CONNECT_TIMEOUT"] = "8s"
+	env["POOL_ACQUIRE_TIMEOUT"] = "250ms"
 	env["MATCH_RADIUS_KM"] = "3.5"
 	env["MATCH_RADIUS_EXPANDED_KM"] = "12"
 	env["MATCH_CANDIDATE_COUNT"] = "40"
@@ -185,6 +189,9 @@ func TestLoadFrom_CustomValues(t *testing.T) {
 	}
 	if cfg.DBConnectTimeout != 8*time.Second {
 		t.Errorf("expected DBConnectTimeout 8s, got %s", cfg.DBConnectTimeout)
+	}
+	if cfg.PoolAcquireTimeout != 250*time.Millisecond {
+		t.Errorf("expected PoolAcquireTimeout 250ms, got %s", cfg.PoolAcquireTimeout)
 	}
 	if cfg.MatchRadiusKM != 3.5 {
 		t.Errorf("expected MatchRadiusKM 3.5, got %v", cfg.MatchRadiusKM)
@@ -302,6 +309,9 @@ func TestLoadFrom_InvalidValues(t *testing.T) {
 		{name: "zero REDIS_OP_TIMEOUT", key: "REDIS_OP_TIMEOUT", value: "0s", wantContain: "REDIS_OP_TIMEOUT"},
 		{name: "invalid DB_QUERY_TIMEOUT", key: "DB_QUERY_TIMEOUT", value: "-1ms", wantContain: "DB_QUERY_TIMEOUT"},
 		{name: "invalid DB_CONNECT_TIMEOUT", key: "DB_CONNECT_TIMEOUT", value: "0s", wantContain: "DB_CONNECT_TIMEOUT"},
+		{name: "invalid POOL_ACQUIRE_TIMEOUT", key: "POOL_ACQUIRE_TIMEOUT", value: "bad", wantContain: "POOL_ACQUIRE_TIMEOUT"},
+		{name: "zero POOL_ACQUIRE_TIMEOUT", key: "POOL_ACQUIRE_TIMEOUT", value: "0s", wantContain: "POOL_ACQUIRE_TIMEOUT"},
+		{name: "negative POOL_ACQUIRE_TIMEOUT", key: "POOL_ACQUIRE_TIMEOUT", value: "-10ms", wantContain: "POOL_ACQUIRE_TIMEOUT"},
 		{name: "invalid MATCH_RADIUS_KM", key: "MATCH_RADIUS_KM", value: "0", wantContain: "MATCH_RADIUS_KM"},
 		{name: "non-numeric MATCH_RADIUS_KM", key: "MATCH_RADIUS_KM", value: "abc", wantContain: "MATCH_RADIUS_KM"},
 		{name: "invalid MATCH_RADIUS_EXPANDED_KM", key: "MATCH_RADIUS_EXPANDED_KM", value: "-1", wantContain: "MATCH_RADIUS_EXPANDED_KM"},

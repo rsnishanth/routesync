@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	"github.com/rsnishanth/routesync/internal/rider"
 )
 
@@ -58,6 +59,10 @@ func (h *riderHandler) createRider(c *gin.Context) {
 			writeError(c, http.StatusConflict, "RIDER_EMAIL_EXISTS", "a rider with that email already exists")
 			return
 		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
+			return
+		}
 		h.logger.Error("create rider failed", "request_id", getRequestID(c), "error", err)
 		writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to create rider")
 		return
@@ -87,6 +92,10 @@ func (h *riderHandler) getRider(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, rider.ErrNotFound) {
 			writeError(c, http.StatusNotFound, "RIDER_NOT_FOUND", "rider not found")
+			return
+		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
 			return
 		}
 		h.logger.Error("get rider failed", "request_id", getRequestID(c), "rider_id", id.String(), "error", err)

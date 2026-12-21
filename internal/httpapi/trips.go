@@ -8,12 +8,15 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/auth"
 	"github.com/rsnishanth/routesync/internal/location"
+	"github.com/rsnishanth/routesync/internal/metrics"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	"github.com/rsnishanth/routesync/internal/trip"
 )
 
@@ -35,16 +38,18 @@ type TripService interface {
 type tripHandler struct {
 	logger   *slog.Logger
 	svc      TripService
+	metrics  *metrics.Metrics
 	matchSem chan struct{}
 }
 
-func newTripHandler(logger *slog.Logger, svc TripService, maxInflight int) *tripHandler {
+func newTripHandler(logger *slog.Logger, svc TripService, maxInflight int, m *metrics.Metrics) *tripHandler {
 	if maxInflight < 1 {
 		maxInflight = 200
 	}
 	return &tripHandler{
 		logger:   logger,
 		svc:      svc,
+		metrics:  m,
 		matchSem: make(chan struct{}, maxInflight),
 	}
 }
@@ -61,11 +66,14 @@ type cancelTripRequest struct {
 }
 
 func (h *tripHandler) createTrip(c *gin.Context) {
+	start := time.Now()
 	// Load shedding semaphore: non-blocking acquire returns 503 immediately when saturated.
 	select {
 	case h.matchSem <- struct{}{}:
 		defer func() { <-h.matchSem }()
 	default:
+		h.metrics.IncClaimFailure("load_shed")
+		h.metrics.ObserveMatch("rejected_inflight", time.Since(start))
 		c.Writer.Header().Set("Retry-After", "1")
 		writeError(c, http.StatusServiceUnavailable, "LOAD_SHEDDED", "too many concurrent match requests; retry shortly")
 		return
@@ -124,33 +132,56 @@ func (h *tripHandler) createTrip(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, trip.ErrIdempotencyKeyReused):
+			h.metrics.IncIdempotencyReplay(http.StatusUnprocessableEntity)
+			h.metrics.ObserveMatch("error", time.Since(start))
 			writeError(c, http.StatusUnprocessableEntity, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was already used with a different request payload")
 		case errors.Is(err, trip.ErrActiveTripExists):
+			h.metrics.IncClaimFailure("active_rider_conflict")
+			h.metrics.ObserveMatch("error", time.Since(start))
 			writeError(c, http.StatusConflict, "ACTIVE_TRIP_EXISTS", "rider already has an active trip")
 		case errors.Is(err, trip.ErrNoDriverFound):
+			h.metrics.ObserveMatch("no_driver", time.Since(start))
 			c.Data(outcome.ResponseStatus, "application/json; charset=utf-8", outcome.ResponseBody)
 		case errors.Is(err, location.ErrEpochRebuilding):
+			h.metrics.IncClaimFailure("epoch_rebuilding")
+			h.metrics.ObserveMatch("error", time.Since(start))
 			c.Writer.Header().Set("Retry-After", "1")
 			writeError(c, http.StatusServiceUnavailable, "EPOCH_REBUILDING", "spatial index is rebuilding; retry shortly")
+		case errors.Is(err, postgres.ErrPoolAcquireTimeout):
+			h.metrics.IncClaimFailure("pool_timeout")
+			h.metrics.ObserveMatch("error", time.Since(start))
+			writePoolTimeoutError(c)
 		default:
 			h.logger.Error("create trip failed", "request_id", getRequestID(c), "rider_id", riderID.String(), "error", err)
 			if strings.Contains(err.Error(), "redis") || strings.Contains(err.Error(), "eval") {
+				h.metrics.IncClaimFailure("redis_error")
+				h.metrics.ObserveMatch("error", time.Since(start))
 				c.Writer.Header().Set("Retry-After", "1")
 				writeError(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE", "spatial index temporarily unavailable")
 				return
 			}
+			h.metrics.IncClaimFailure("error")
+			h.metrics.ObserveMatch("error", time.Since(start))
 			writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to create trip")
 		}
 		return
 	}
 
 	if outcome.Replayed {
+		h.metrics.IncIdempotencyReplay(outcome.ResponseStatus)
+		result := "matched"
+		if outcome.ResponseStatus == http.StatusConflict {
+			result = "no_driver"
+		}
+		h.metrics.ObserveMatch(result, time.Since(start))
 		c.Writer.Header().Set("Idempotency-Replayed", "true")
 		c.Data(outcome.ResponseStatus, "application/json; charset=utf-8", outcome.ResponseBody)
 		return
 	}
 
 	if outcome.RedisSyncErr != nil {
+		h.metrics.IncClaimFailure("redis_error")
+		h.metrics.ObserveMatch("matched", time.Since(start))
 		h.logger.Error("trip claim redis sync failed",
 			"request_id", getRequestID(c),
 			"trip_id", outcome.Trip.ID.String(),
@@ -161,6 +192,7 @@ func (h *tripHandler) createTrip(c *gin.Context) {
 		return
 	}
 
+	h.metrics.ObserveMatch("matched", time.Since(start))
 	c.JSON(http.StatusCreated, outcome.Trip)
 }
 
@@ -179,6 +211,10 @@ func (h *tripHandler) getTrip(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, trip.ErrNotFound) {
 			writeError(c, http.StatusNotFound, "TRIP_NOT_FOUND", "trip not found")
+			return
+		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
 			return
 		}
 		h.logger.Error("get trip failed", "request_id", getRequestID(c), "trip_id", id.String(), "error", err)
@@ -222,6 +258,10 @@ func (h *tripHandler) getActiveTrip(c *gin.Context) {
 			writeError(c, http.StatusNotFound, "TRIP_NOT_FOUND", "no active trip found")
 			return
 		}
+		if errors.Is(err, postgres.ErrPoolAcquireTimeout) {
+			writePoolTimeoutError(c)
+			return
+		}
 		h.logger.Error("get active trip failed", "request_id", getRequestID(c), "user_id", userID.String(), "error", err)
 		writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to fetch active trip")
 		return
@@ -240,6 +280,7 @@ func (h *tripHandler) acceptOffer(c *gin.Context) {
 		h.writeTransitionError(c, tripID, "accept offer", err)
 		return
 	}
+	h.metrics.IncOfferOutcome("accepted")
 	c.JSON(http.StatusOK, t)
 }
 
@@ -253,6 +294,7 @@ func (h *tripHandler) declineOffer(c *gin.Context) {
 		h.writeTransitionError(c, tripID, "decline offer", err)
 		return
 	}
+	h.metrics.IncOfferOutcome("declined")
 	if redisErr != nil {
 		h.logger.Error("decline offer redis sync failed", "request_id", getRequestID(c), "trip_id", tripID.String(), "error", redisErr)
 		c.Writer.Header().Set("Retry-After", "1")
@@ -311,6 +353,7 @@ func (h *tripHandler) cancelTrip(c *gin.Context) {
 		h.writeTransitionError(c, tripID, "cancel trip", err)
 		return
 	}
+	h.metrics.IncOfferOutcome("cancelled")
 	if redisErr != nil {
 		h.logger.Error("cancel trip redis sync failed", "request_id", getRequestID(c), "trip_id", tripID.String(), "error", redisErr)
 		c.Writer.Header().Set("Retry-After", "1")
@@ -330,6 +373,8 @@ func (h *tripHandler) writeTransitionError(c *gin.Context, tripID uuid.UUID, op 
 		writeError(c, http.StatusConflict, "OFFER_EXPIRED", "trip offer has expired")
 	case errors.Is(err, trip.ErrInvalidTripState):
 		writeError(c, http.StatusConflict, "INVALID_TRIP_STATE", "trip state does not allow this transition")
+	case errors.Is(err, postgres.ErrPoolAcquireTimeout):
+		writePoolTimeoutError(c)
 	default:
 		h.logger.Error(op+" failed", "request_id", getRequestID(c), "trip_id", tripID.String(), "error", err)
 		writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to "+op)

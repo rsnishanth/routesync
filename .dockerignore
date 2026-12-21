@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+tmp/
+.vscode/
+.idea/
+*.swp
+docs/benchmarks/raw/
+*.log
+*.exe

@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -46,4 +48,9 @@ func writeError(c *gin.Context, status int, code, message string) {
 			RequestID: getRequestID(c),
 		},
 	})
+}
+
+func writePoolTimeoutError(c *gin.Context) {
+	c.Writer.Header().Set("Retry-After", "1")
+	writeError(c, http.StatusServiceUnavailable, "POOL_TIMEOUT", "database connection pool exhausted; retry shortly")
 }

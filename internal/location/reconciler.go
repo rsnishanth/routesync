@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/driver"
+	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
 const (
@@ -42,6 +43,7 @@ type Reconciler struct {
 	pg        ReconcilerPGStore
 	redis     ReconcilerRedisStore
 	logger    *slog.Logger
+	metrics   *metrics.Metrics
 	interval  time.Duration
 	staleTTL  time.Duration
 	batchSize int
@@ -68,6 +70,11 @@ func NewReconciler(pg ReconcilerPGStore, redis ReconcilerRedisStore, logger *slo
 		batchSize: defaultReconcileBatchSize,
 		now:       time.Now,
 	}
+}
+
+// SetMetrics attaches Prometheus metrics to the reconciler.
+func (r *Reconciler) SetMetrics(m *metrics.Metrics) {
+	r.metrics = m
 }
 
 // Run ticks every interval until ctx is cancelled.
@@ -186,6 +193,10 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (ReconcileStats, error) 
 				return stats, err
 			}
 			stats.MarkedOff += affected
+			r.metrics.AddStaleReconciled("marked_offline", affected)
+			if skipped := int64(len(staleIDs)) - affected; skipped > 0 {
+				r.metrics.AddStaleReconciled("skipped", skipped)
+			}
 			if err := r.redis.RemoveSeen(ctx, staleIDs); err != nil {
 				r.logger.Warn("failed to remove reconciled drivers from drivers:seen", "error", err)
 			}

@@ -38,6 +38,62 @@ services:
           cpus: "0.5"
           memory: 256M
 
+  routesync:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      HTTP_PORT: "8080"
+      METRICS_PORT: "9090"
+      POSTGRES_DSN: ${COMPOSE_POSTGRES_DSN:-postgres://${POSTGRES_USER:-routesync}:${POSTGRES_PASSWORD:-routesync}@postgres:5432/${POSTGRES_DB:-routesync}?sslmode=disable}
+      REDIS_ADDR: ${COMPOSE_REDIS_ADDR:-redis:6379}
+      AUTH_HMAC_SECRET: ${AUTH_HMAC_SECRET:?AUTH_HMAC_SECRET must be set (min 32 bytes)}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-15s}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      STALE_DRIVER_TTL: ${STALE_DRIVER_TTL:-30s}
+      RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-10s}
+      LOCATION_RATE_LIMIT_RPS: ${LOCATION_RATE_LIMIT_RPS:-2}
+      LOCATION_RATE_LIMIT_BURST: ${LOCATION_RATE_LIMIT_BURST:-5}
+      LOCATION_MAX_BATCH: ${LOCATION_MAX_BATCH:-50}
+      REDIS_OP_TIMEOUT: ${REDIS_OP_TIMEOUT:-50ms}
+      DB_QUERY_TIMEOUT: ${DB_QUERY_TIMEOUT:-500ms}
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5s}
+      POOL_ACQUIRE_TIMEOUT: ${POOL_ACQUIRE_TIMEOUT:-150ms}
+      MATCH_RADIUS_KM: ${MATCH_RADIUS_KM:-5}
+      MATCH_RADIUS_EXPANDED_KM: ${MATCH_RADIUS_EXPANDED_KM:-10}
+      MATCH_CANDIDATE_COUNT: ${MATCH_CANDIDATE_COUNT:-25}
+      OFFER_TTL: ${OFFER_TTL:-30s}
+      MAX_MATCH_ATTEMPTS: ${MAX_MATCH_ATTEMPTS:-3}
+      OFFER_REAPER_INTERVAL: ${OFFER_REAPER_INTERVAL:-5s}
+      MAX_INFLIGHT_MATCHES: ${MAX_INFLIGHT_MATCHES:-200}
+      IDEMPOTENCY_TTL: ${IDEMPOTENCY_TTL:-24h}
+      WS_SEND_BUFFER: ${WS_SEND_BUFFER:-64}
+      WS_PING_INTERVAL: ${WS_PING_INTERVAL:-20s}
+      WS_PONG_TIMEOUT: ${WS_PONG_TIMEOUT:-30s}
+      WS_TICKET_TTL: ${WS_TICKET_TTL:-30s}
+      OUTBOX_BATCH: ${OUTBOX_BATCH:-100}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-200ms}
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${METRICS_PORT:-9090}:9090"
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 512M
+
 volumes:
   postgres_data:
   redis_data:

@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/location"
+	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
 const (
@@ -72,10 +73,16 @@ type CreateTripOutcome struct {
 
 // Service coordinates matching, trip transitions, offer timeout reaping, and idempotency cleanup.
 type Service struct {
-	store  Store
-	redis  RedisMatcher
-	logger *slog.Logger
-	cfg    Config
+	store   Store
+	redis   RedisMatcher
+	logger  *slog.Logger
+	metrics *metrics.Metrics
+	cfg     Config
+}
+
+// SetMetrics attaches Prometheus metrics to the trip service.
+func (s *Service) SetMetrics(m *metrics.Metrics) {
+	s.metrics = m
 }
 
 // NewService constructs a trip Service.
@@ -172,10 +179,14 @@ func (s *Service) CreateTrip(ctx context.Context, riderID uuid.UUID, idempotency
 				return s.replayAfterDuplicate(ctx, riderID, idempotencyKey, reqHash)
 			}
 			if errors.Is(err, ErrClaimConflict) {
+				s.metrics.IncClaimFailure("invariant_violation")
 				s.logger.Error("match claim invariant conflict", "rider_id", riderID.String(), "trip_id", tripID.String(), "error", err)
 				continue
 			}
 			return CreateTripOutcome{}, err
+		}
+		if !claimed {
+			s.metrics.IncClaimFailure("all_busy_or_locked")
 		}
 		if claimed {
 			var syncErr error
@@ -367,6 +378,15 @@ func (s *Service) rematchTrip(ctx context.Context, t Trip) (Trip, error, error) 
 
 // ReapExpiredOffers executes one sweep of expired MATCHED offers.
 func (s *Service) ReapExpiredOffers(ctx context.Context) (int, error) {
+	if s.metrics != nil {
+		if counter, ok := s.store.(interface {
+			CountPendingOffers(context.Context) (int, error)
+		}); ok {
+			if pending, cerr := counter.CountPendingOffers(ctx); cerr == nil {
+				s.metrics.SetOffersPending(pending)
+			}
+		}
+	}
 	ids, err := s.store.ListExpiredOfferIDs(ctx, defaultReaperBatchSize)
 	if err != nil {
 		return 0, err
@@ -383,6 +403,7 @@ func (s *Service) ReapExpiredOffers(ctx context.Context) (int, error) {
 			continue
 		}
 		reaped++
+		s.metrics.IncOfferOutcome("timeout")
 
 		if res.ReleasedDriverID != nil {
 			if syncErr := s.redis.MarkDriverTimedOutOffline(ctx, *res.ReleasedDriverID); syncErr != nil {
@@ -401,6 +422,15 @@ func (s *Service) ReapExpiredOffers(ctx context.Context) (int, error) {
 		}
 		if rematchRedisErr != nil {
 			s.logger.Warn("failed to sync rematched driver in redis after timeout", "trip_id", updated.ID.String(), "error", rematchRedisErr)
+		}
+	}
+	if s.metrics != nil {
+		if counter, ok := s.store.(interface {
+			CountPendingOffers(context.Context) (int, error)
+		}); ok {
+			if pending, cerr := counter.CountPendingOffers(ctx); cerr == nil {
+				s.metrics.SetOffersPending(pending)
+			}
 		}
 	}
 	return reaped, nil

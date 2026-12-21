@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
 const defaultRequestTimeout = 2 * time.Second
@@ -26,6 +27,7 @@ type RouterDeps struct {
 	LocationIngestor   LocationIngestor
 	AvailSync          AvailabilitySyncer
 	RateLimiter        *DriverRateLimiter
+	Metrics            *metrics.Metrics
 	LocationMaxBatch   int
 	MaxInflightMatches int
 }
@@ -86,7 +88,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				v1.GET("/riders/:id", requireRoles(auth.RoleAdmin, auth.RoleRider), rh.getRider)
 			}
 			if deps.Trips != nil {
-				th := newTripHandler(deps.Logger, deps.Trips, deps.MaxInflightMatches)
+				th := newTripHandler(deps.Logger, deps.Trips, deps.MaxInflightMatches, deps.Metrics)
 				v1.POST("/trips", requireRoles(auth.RoleRider), th.createTrip)
 				v1.GET("/trips/active", requireRoles(auth.RoleRider, auth.RoleDriver), th.getActiveTrip)
 				v1.GET("/trips/:id", requireRoles(auth.RoleAdmin, auth.RoleRider, auth.RoleDriver), th.getTrip)
@@ -104,10 +106,14 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 				lh := &locationHandler{
 					logger:   deps.Logger,
 					ingestor: deps.LocationIngestor,
+					metrics:  deps.Metrics,
 					maxBatch: maxBatch,
 				}
 				handlers := []gin.HandlerFunc{requireRoles(auth.RoleDriver)}
 				if deps.RateLimiter != nil {
+					if deps.Metrics != nil {
+						deps.RateLimiter.SetOnReject(deps.Metrics.IncRateLimitRejection)
+					}
 					handlers = append(handlers, deps.RateLimiter.Middleware(func(c *gin.Context) string {
 						claims, ok := getClaims(c)
 						if !ok {

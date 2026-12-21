@@ -229,3 +229,49 @@ All items below are **RESOLVED** for Phase 5 and beyond (superseding earlier pla
 
 ### P5-6: Graceful Shutdown & Out-of-Scope Items — **RESOLVED**
 - **Decision:** On `SIGTERM`/`SIGINT`, send close frame `1001 Going Away` to all sockets and drain background workers (outbox dispatcher, reconciler, reaper, cleanup, eviction) within `SHUTDOWN_TIMEOUT`. Deferred/out of scope in Phase 5: live `trip.driver_location` push, Redis Pub/Sub, multi-instance fan-out, admin WebSocket, WS replay, and Prometheus metrics registration.
+
+---
+
+## Addendum: Phase 6 defaults
+
+All items below are **RESOLVED** for Phase 6 and beyond (superseding earlier placeholders where noted).
+
+### P6-1: Prometheus Metrics & Cardinality Rules — **RESOLVED**
+- **Decision:** Use `github.com/prometheus/client_golang` with a dedicated registry served on `METRICS_PORT` (`9090`) at `/metrics` **only** (no `pprof` or debug endpoints). All application metrics use the `routesync_` prefix, plus standard Go runtime and process collectors (`go_goroutines`, heap, GC, process stats). Canonical metric set (no duplicate aliases; `routesync_ws_dropped_ephemeral_total` dropped because live `trip.driver_location` push is out of scope in v1):
+  - `routesync_match_duration_seconds` (histogram, label `result`: `matched|no_driver|rejected_inflight|error`; buckets `0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0`)
+  - `routesync_match_total{result}` (`matched`, `no_driver`, `rejected_inflight`, `error`)
+  - `routesync_claim_failures_total{reason}` (`all_busy_or_locked`, `invariant_violation`, `pool_timeout`, `redis_error`, `epoch_rebuilding`, `load_shed`, `active_rider_conflict`, `error`)
+  - `routesync_location_updates_total{result}` (`accepted`, `out_of_order`, `rejected`)
+  - `routesync_location_batch_size` (histogram; buckets `1, 2, 5, 10, 20, 35, 50`)
+  - `routesync_offers_pending` (gauge)
+  - `routesync_offer_outcomes_total{outcome}` (`accepted`, `declined`, `timeout`, `cancelled`)
+  - `routesync_ws_connections` (gauge)
+  - `routesync_ws_closed_total{code}` (`1001`, `1013`, `1011`, `normal`)
+  - `routesync_ws_dispatch_lag_seconds` (histogram)
+  - `routesync_outbox_pending` (gauge)
+  - `routesync_outbox_dispatch_total{result}` (`dispatched`, `error`)
+  - `routesync_stale_reconciled_total{outcome}` (`marked_offline`, `skipped`)
+  - `routesync_epoch_rebuilds_total{reason}` (`missing`, `changed`)
+  - `routesync_idempotency_replays_total{status}` (`201`, `409`, `422`)
+  - `routesync_ratelimit_rejections_total` (counter)
+  - `routesync_db_pool_acquire_timeouts_total` (counter)
+- **Rationale:** Bounded label cardinality (never `driver_id`, `trip_id`, or `rider_id`) keeps memory predictable in Prometheus and avoids duplicate counters for the same event. `result` on `routesync_match_duration_seconds` lets dashboards inspect both overall and per-outcome latency without separate histograms.
+
+### P6-2: Pool Acquire Cap (`POOL_ACQUIRE_TIMEOUT`) — **RESOLVED**
+- **Decision:** Enforce `POOL_ACQUIRE_TIMEOUT=150ms` (referenced to `architecture.md` §12) as a `context.WithTimeout` deadline strictly around `pgxpool.Pool.Acquire`. Only when `pool.Acquire` itself returns `context.DeadlineExceeded` is the error classified as a pool acquire timeout: it returns HTTP `503 Service Unavailable` with the standard error body (`POOL_TIMEOUT`), sets `Retry-After: 1`, and increments `routesync_db_pool_acquire_timeouts_total`. Query execution timeouts (`DB_QUERY_TIMEOUT=500ms`) keep their existing behavior and **must not** increment that counter. No other timeout config keys are added.
+- **Rationale:** `pgxpool.Config` has no built-in `AcquireTimeout` field; scoping a context deadline strictly around `Acquire` cleanly separates connection-pool saturation from slow SQL execution.
+
+### P6-3: Phase 6 Gating Load Profiles (T1–T7) — **RESOLVED**
+- **Decision:** Short gating profiles are used for Phase 6 verification; the original 10-minute / 30-minute soak durations remain planned as a later final run (not dropped targets). `T3b`–`T3d` (idempotency, offer timeout, mid-claim `SIGKILL`) are marked `DEFERRED` (not dropped).
+  - **T1 (Location ingest):** 1,000 updates/s for 60 s across 500 `AVAILABLE` drivers (batch size 2, 1 req/s/driver, 5% out-of-order) + 1 abusive driver exceeding rate limit. Pass: 0% `5xx`, non-abusive `202` rate = 100%, abusive driver gets `429`. Report p50/p95/p99, error rate, and 202/429/503 counts.
+  - **T2 (Steady-state match):** 150 match req/s + 1,000 updates/s + 500 open WebSockets for 5 min (2,000 drivers, 2,000 riders, matched trips cycled promptly). Gate: match **p95 < 100 ms**, SQL Invariants 1, 3, 4 = 0 rows.
+  - **T3 (Contention burst):** 5,000 concurrent `POST /v1/trips` requests (5,000 unique riders vs 500 hot-spot drivers, `sync.WaitGroup` barrier). Gate: SQL Invariants 1, 3, 4 = 0 rows, zero unhandled `500`s. Latency reported only.
+  - **T4 (WS fan-out):** 500 WebSocket connections (250 riders + 250 drivers) via single-use tickets; 250 matches delivering 1 event per connection (500 total). Gate: 500/500 received within 10 s.
+  - **T5 (Redis outage & epoch rebuild):** Under steady load with active `ON_TRIP` drivers, run `docker compose stop redis` (confirm `503`s), `docker compose start redis` (confirm recovery), then `DEL routesync:epoch` (since AOF preserves it across restart) and confirm `routesync_epoch_rebuilds_total` increments, `ON_TRIP` guards survive, and SQL Invariants 1, 3, 4 = 0 rows.
+  - **T6 (Postgres pause mid-claim):** During a concurrent claim burst (200 concurrent matches vs 200 drivers), `docker compose pause postgres` for 3 s, then `unpause`. Gate: `/readyz` recovers to `200`, SQL Invariants 1, 3, 4 = 0 rows (no inconsistent driver rows).
+  - **T7 (SIGTERM under load):** With steady load + 100 open WebSockets against the containerized service, record `go_goroutines` from `:9090/metrics` before load and after clients disconnect (before exit), then send `SIGTERM`. Gate: all 100 sockets receive close frame `1001`, process exits with code `0` within `SHUTDOWN_TIMEOUT` (15 s).
+- **Rationale:** Matches the Phase 6 prompt's gating suite while preserving long-duration soaks and `SIGKILL` drills as explicit follow-ups. Stale-driver reconciliation remains verified by the Phase 3 integration test suite.
+
+### P6-4: Load Harness & Reproducible Test Rig — **RESOLVED**
+- **Decision:** Run RouteSync, PostgreSQL, and Redis in Docker Compose with pinned resource limits (`routesync`: `2.0` CPUs / `512M`; `postgres`: `1.0` CPU / `512M`; `redis`: `0.5` CPU / `256M`; `stop_grace_period: 20s`). Run the Go load generator (`cmd/loadtest`) on the host so it does not compete inside the `routesync` cgroup. Chaos drills live in `scripts/chaos` using `docker compose stop`/`start`/`pause`/`unpause`. Every benchmark run records host CPU, RAM, OS, Docker version, and Go version, noting that running on a shared host affects absolute latency.
+- **Rationale:** Cross-platform Go tooling works identically on Windows and Linux without external tools (`k6`, `wrk`, `vegeta`) or hardcoded paths, and host-side load generation avoids conflating client CPU limits with server capacity.

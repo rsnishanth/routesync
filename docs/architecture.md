@@ -215,7 +215,7 @@ Estimated memory for **5,000 active drivers**: ~**2.5 MB** raw (well under 15 MB
 | `routesync:epoch` | String | UUIDv4 generated on cold start / rebuild | Fixed key name checked on every location write; missing or changed value triggers rebuild and `ON_TRIP` re-hydration. |
 
 > **Why not Redis TTL (`EXPIRE`) for stale drivers?**  
-> Redis cannot expire individual members of a Sorted Set / GEO index. Keyspace expiry notifications are unreliable fire-and-forget Pub/Sub that drop events on disconnect. A dedicated `drivers:heartbeat` ZSET scanned by `ZRANGEBYSCORE` is deterministic, crash-safe, and atomic.
+> Redis cannot expire individual members of a Sorted Set / GEO index. Keyspace expiry notifications are unreliable fire-and-forget Pub/Sub that drop events on disconnect. A dedicated `drivers:seen` ZSET scanned by `ZRANGEBYSCORE` is deterministic, crash-safe, and atomic.
 
 ### 3.3 PostgreSQL Schema, Indexes & Constraints
 
@@ -685,6 +685,11 @@ Configurable threshold: **`STALE_DRIVER_TTL = 30s`** (with `RECONCILE_INTERVAL =
 1. **Layer 1 — Background Stale-Driver Reconciliation (every 10 s):** Removes expired heartbeats from Redis and marks stale `AVAILABLE` drivers `OFFLINE` in **both Redis and PostgreSQL** (guarded so `ON_TRIP` drivers are never modified; see full details in Section 13).
 2. **Layer 2 — Lazy Read-Time Filter (inside matching Lua):** Drops expired candidates from `GEOSEARCH` results immediately and removes them from `drivers:geo`, even if the background reconciler is delayed.
 
+### 5.5 Phase 6 Ingestion Targets & Telemetry
+
+- Target sustained rate: **1,000 location updates/s** (client-batched HTTP `PUT /v1/drivers/location`, 60 s gating run in Phase 6; 10-min soak planned as a later final run).
+- Telemetry: `routesync_location_updates_total{result}` (`accepted`, `out_of_order`, `rejected`), `routesync_location_batch_size`, and `routesync_ratelimit_rejections_total`.
+
 ---
 
 ## 6. Trip Lifecycle & State Machine
@@ -854,18 +859,20 @@ No target below is claimed as met. Every target is verified via reproducible scr
 
 ### 9.2 Load, Correctness & Robustness Test Suite
 
-| Test | Profile | Pass Criteria (To Be Measured) |
+Phase 6 gating runs use the **short durations** below (the original 10-minute / 30-minute soak durations remain planned as a **later final run**, not dropped targets). `T3b`–`T3d` and the `SIGKILL` crash drill are **DEFERRED** (not dropped). Stale-driver reconciliation (`STALE_DRIVER_TTL=30s`, `RECONCILE_INTERVAL=10s`) is covered by the Phase 3 integration test suite.
+
+| Test | Profile (Phase 6 Gating) | Pass Criteria |
 | :--- | :--- | :--- |
-| **T1: Sustained Location Ingestion** | 1,000 updates/s sustained for 10 min (client batches every 1–3 s via `PUT /v1/drivers/location`), plus 10% out-of-order timestamps and 1 abusive driver exceeding rate limit. | Zero 5xx errors at 1,000/s; abusive driver receives `429` without affecting others; out-of-order packets do not overwrite newer positions; record p50/p95/p99, Redis CPU/RAM, Go heap. |
-| **T2: Steady-State Match Latency SLA** | **~150 match req/s** + **1,000 loc/s** + **500 open WS connections** for 10 min. | **Target: match p95 < 100 ms** under this steady-state envelope. Record p50/p95/p99 and Redis/PG/WS stage breakdowns. |
-| **T3a: 5,000 Concurrent Match Correctness Test** | 5,000 simultaneous requests released via `sync.WaitGroup` barrier against 100, 500, and 5,000 drivers (hot-spot pickup). | **0 double-bookings** across all SQL invariants. Every request returns unique `201 MATCHED`, `409 NO_DRIVER_FOUND`, or explicit `503` load shed (zero silent drops, zero unhandled 500s). **Latency reported, not gated.** |
-| **T3b: Idempotency Test** | Send identical `POST /v1/trips` with the **same `Idempotency-Key`** twice sequentially and 10× concurrently (both `201 MATCHED` and `409 NO_DRIVER_FOUND` cases), plus a mismatched payload test. | Exactly **one** trip row created; all matching retries return identical HTTP status & body; mismatched payload with reused key returns `422`. |
-| **T3c: Offer Timeout Test** | Match a trip to Driver D1 who never accepts (and verify D2 is available nearby). Also test case where D2 is absent. | Unanswered offer expires within **30 s** (+ reaper tick ≤ 5 s): D1 becomes `OFFLINE`, trip re-matches to **D2** (`MATCHED`). Without D2, trip ends in `NO_DRIVER_FOUND`. Late accept by D1 returns `409`. |
-| **T3d: Crash Test (Mid-Claim `SIGKILL`)** | Run concurrent matching while issuing `docker kill -s SIGKILL` mid-claim; repeat 5 times. Restart service and wait 10 s for outbox & reconciler. | **0 double-bookings**, **0 inconsistent drivers** (Invariant 4 returns 0 rows), `trip_events.dispatched_at IS NULL` drains to 0. |
-| **T4: 500 WebSocket Soak & Backpressure** | 500 concurrent ticket-authenticated WS clients for 30 min + 5 stalled TCP readers + ticket replay attempt. | Reused WS ticket rejected (`401`). Healthy clients remain connected with flat goroutine/RAM footprint; stalled readers trigger ephemeral drops and `1013` close without slowing healthy clients. |
-| **T5: Redis Restart / Flush & Epoch Rebuild Test** | While 50 trips are `ON_TRIP` and 1,000 loc/s runs, execute `FLUSHALL` (and separately `SET routesync:epoch bad-value` and restart container). | Service detects missing/changed epoch, returns `503` briefly during rebuild, ignores old geo data, rebuilds `drivers:geo` from fresh pings, preserves all 50 `ON_TRIP` guards, and yields **0 double-bookings**. |
-| **T6: Graceful Shutdown Test** | During steady-state load (active matches + 100 WS clients), send `SIGTERM` to Go container. | Listener stops accepting new requests immediately; **all in-flight match requests complete** with valid responses before exit; WS clients receive close frame `1001`; pending location batch flushes; exit code 0 within shutdown deadline. |
-| **T7: Stale-Driver Reconciliation Test** | Set 20 drivers `AVAILABLE`, stop pings for 10 of them, keep 10 pinging (and 2 `ON_TRIP` silent). Wait > 15 s + 5 s tick. | The 10 silent `AVAILABLE` drivers become `OFFLINE` in **both Redis and PostgreSQL**; active 10 remain `AVAILABLE`; 2 silent `ON_TRIP` drivers remain `ON_TRIP` (emitting `trip.driver_stale`). |
+| **T1: Sustained Location Ingestion** | 1,000 updates/s for **60 s** (10-min soak deferred to final run) across 500 `AVAILABLE` drivers (batch size 2, 1 req/s/driver), 5% out-of-order timestamps, + 1 abusive driver exceeding rate limit. | Zero `5xx` errors; non-abusive `202` rate = 100%; abusive driver receives `429`. Report p50/p95/p99, error rate, and 202/429/503 counts. |
+| **T2: Steady-State Match Latency SLA** | **150 match req/s** + **1,000 updates/s** + **500 open WS connections** for **5 min** (10-min soak deferred to final run), cycling matched trips promptly across 2,000 drivers & 2,000 riders. | **Gate: match p95 < 100 ms**. SQL Invariants 1, 3, 4 = 0 rows. Report p50/p95/p99 and error counts. |
+| **T3: 5,000 Concurrent Match Burst** | 5,000 concurrent `POST /v1/trips` requests (5,000 unique riders vs 500 hot-spot drivers, `sync.WaitGroup` barrier). | **0 double-bookings** (SQL Invariants 1, 3, 4 = 0 rows). Only `201`, `409`, or `503` responses (zero unhandled `500`s). **Latency reported only, not gated.** |
+| **T3b: Idempotency Test** | Sequential & concurrent duplicate `Idempotency-Key` retries + mismatched payload. | **DEFERRED** (covered by Phase 4 integration tests; formal harness drill deferred). |
+| **T3c: Offer Timeout Test** | Unanswered offer expiry after `OFFER_TTL=30s` + `OFFER_REAPER_INTERVAL=5s`. | **DEFERRED** (covered by Phase 4 integration tests; formal harness drill deferred). |
+| **T3d: Crash Test (Mid-Claim `SIGKILL`)** | `docker kill -s SIGKILL` mid-claim × 5, restart & verify invariants. | **DEFERRED** (not dropped). |
+| **T4: 500 WebSocket Fan-Out** | 500 ticket-authenticated WS connections (250 riders + 250 drivers); trigger 250 matches (1 event per connection = 500 deliveries). (30-min soak + stalled readers deferred to final run.) | All **500/500** connections receive their expected role-scoped `trip.event` within 10 s. |
+| **T5: Redis Outage & Epoch Rebuild** | Under steady load with active `ON_TRIP` drivers: `docker compose stop redis`, confirm `503`s, `docker compose start redis`, confirm recovery, then **`DEL routesync:epoch`** (since AOF preserves it across restart). | `503` responses during outage; `routesync_epoch_rebuilds_total` increments after `DEL routesync:epoch`; `ON_TRIP` guards survive; SQL Invariants 1, 3, 4 = 0 rows. |
+| **T6: Postgres Pause Mid-Claim** | During a concurrent claim burst (200 matches vs 200 drivers), `docker compose pause postgres` for 3 s, then `unpause`. | `/readyz` recovers to `200`; **0 inconsistent driver rows** (SQL Invariants 1, 3, 4 = 0 rows). |
+| **T7: Graceful Shutdown (`SIGTERM`)** | Under steady load + 100 open WS connections in container, record `go_goroutines` from `:9090/metrics` before load and after clients disconnect (before exit), then send `SIGTERM`. | All 100 WS clients receive close frame `1001`; container exits with code `0` within `SHUTDOWN_TIMEOUT` (`15s`). Report `go_goroutines` delta. |
 
 ### 9.3 SQL Invariants (Must Return 0 Rows After Every Test)
 
@@ -942,7 +949,7 @@ WHERE dispatched_at IS NULL;
 | **Phase 2: Schema & Driver Registry** | Schema, auth & drivers | `golang-migrate` SQL schema (`riders`, `drivers`, `trips`, `idempotency_keys`, `trip_events`), driver CRUD & conditional availability (`POST /v1/drivers`, `GET /v1/drivers/:id`, `PUT /v1/drivers/:id/availability`), HMAC 15 min `TokenVerifier`, server-generated `X-Request-ID`, standard error body, `:9090/metrics` scaffold, rate limiter unit-tested (unmounted). | `make migrate` idempotent, unit + integration tests pass, `uq_trips_active_driver` rejects double active trips. |
 | **Phase 3: Location Pipeline** | Ingestion, rate limit & epoch | Client-batched `PUT /v1/drivers/location`, mount per-driver rate limiter **with 5 min idle-entry eviction**, bounded coalescing batcher with `503` load shedding, Lua script with `routesync:epoch` check + rebuild coordinator, 10 s stale-driver reconciler (`STALE_DRIVER_TTL=30s`), finalize `pgxpool` 150 ms acquire cap decision. | **T1** & **T7** pass; `ON_TRIP` leak prevention & rate limit verified. |
 | **Phase 4: Matching & Trips** | Zero-double-book core | `5 km → 10 km` Redis lookup Lua, single-CTE `SKIP LOCKED` claim + `idempotency_keys` stored responses, `409 NO_DRIVER_FOUND`, trip REST endpoints (`accept`, `decline`, `start`, `complete`, `cancel`), 30 s offer-timeout reaper. | **T3a**, **T3b**, **T3c** pass all 5 SQL invariants with **0 rows**; illegal state transitions return `409`. |
-| **Phase 5: WebSocket & Outbox** | Live real-time push | `POST /v1/ws/ticket` + `GETDEL`, `coder/websocket` gateway, `Hub` with safe `connID` unregister, priority drop policy, 25 s Ping / 60 s timeout, `trip_events` outbox dispatcher, throttled ≤ 1 Hz `ON_TRIP` push, `GET /v1/trips/active`, close frame `1001` on shutdown. | **T4** passes 500-client soak & ticket replay test; stalled clients isolated. |
+| **Phase 5: WebSocket & Outbox** | Live real-time push | `POST /v1/ws/ticket` + `GETDEL`, `coder/websocket` gateway, `Hub` with safe `connID` unregister, `1013` slow-client close, `20s` Ping / `30s` Pong timeout, `trip_events` outbox dispatcher, `GET /v1/trips/active`, close frame `1001` on shutdown. | **T4** passes; stalled clients isolated. |
 | **Phase 6: Verification & Chaos** | Hardening & benchmarks | Full **T1–T7** suite, recorded benchmark report (steady-state p50/p95/p99 + 5,000-burst report + Compose limits), `SIGKILL` crash drill (**T3d**), Redis `FLUSHALL`/epoch drill (**T5**), graceful shutdown drill (**T6**), Prometheus metrics registration on `:9090`. | Reproducible report committed; all 5 SQL invariants return 0 rows after every test. |
 | **Phase 7: Horizontal Scale (Post-v1)** | Multi-instance readiness | Redis Pub/Sub WS fan-out, PG advisory locks for single-shot reapers, PgBouncer config, Compose profile with 2+ Go instances behind LB. | **T3a** + **T4** pass across 2+ instances with zero changes to matching/schema. |
 
@@ -973,7 +980,7 @@ Every Redis and PostgreSQL call receives the **derived HTTP request `context.Con
 | Redis `GEOSEARCH` / Lua / `GETDEL` (`REDIS_OP_TIMEOUT`) | `50 ms` (default, configurable; pool dial `500 ms`, read/write `100 ms`) | Fail fast; returns `503` |
 | PostgreSQL startup connect (`DB_CONNECT_TIMEOUT`) | `5 s` (default, configurable) | Fail startup with clear error |
 | PostgreSQL general query (`DB_QUERY_TIMEOUT`) | `500 ms` (default, configurable) | Roll back / fail request cleanly |
-| PostgreSQL `pgxpool` acquire | **DEFERRED** *(do not implement in Phase 3)* | `503 Service Unavailable` when decided |
+| PostgreSQL `pgxpool` acquire (`POOL_ACQUIRE_TIMEOUT`) | `150 ms` (default, configurable; `context.WithTimeout` on `pool.Acquire`) | `503 Service Unavailable` (`POOL_TIMEOUT`, `Retry-After: 1`) + increment `routesync_db_pool_acquire_timeouts_total` |
 | PostgreSQL match claim CTE | `250 ms` (`statement_timeout = '300ms'` per tx) | Roll back cleanly; return `503` |
 | PostgreSQL trip transition tx | `500 ms` | Roll back cleanly; return `503` |
 | Background workers (outbox, reconciler, reaper) | `5 s` per tick (derived from service root shutdown context) | Log timeout, release locks, retry next tick |
@@ -1067,26 +1074,30 @@ On receiving `SIGINT` or `SIGTERM`, the service executes a deterministic ordered
 - **Privacy / hygiene:** Never log bearer tokens, HMAC secrets, raw WS tickets, or full GPS coordinate streams at `INFO` level (coordinates only at `DEBUG` when explicitly enabled).
 - **Log level policy:** `INFO` for lifecycle/state transitions and rebuild events; `WARN` for rate-limit spikes, offer timeouts, epoch mismatch, load shedding; `ERROR` for invariant violations, unexpected DB errors, failed shutdown phases.
 
-### 17.2 Prometheus Metrics (`/metrics`)
+### 17.2 Prometheus Metrics (`:9090/metrics` only)
+
+Served on `METRICS_PORT` (default `9090`) at `/metrics` only (no `pprof` or debug handlers). No metric uses `driver_id`, `trip_id`, or `rider_id` as labels. `routesync_ws_dropped_ephemeral_total` is dropped because live `trip.driver_location` push is out of scope in v1.
 
 | Metric | Type | Labels | Purpose |
 | :--- | :--- | :--- | :--- |
-| `routesync_match_duration_seconds` | Histogram | `result` (`matched`\|`no_driver`\|`shed`\|`error`) | End-to-end match latency (buckets: `0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0`). |
-| `routesync_match_redis_seconds` | Histogram | `radius_km` (`5`\|`10`) | Redis candidate lookup sub-timing. |
-| `routesync_match_pg_tx_seconds` | Histogram | `outcome` (`claimed`\|`empty`\|`conflict`\|`error`) | Postgres claim transaction sub-timing. |
-| `routesync_match_claim_failures_total` | Counter | `reason` (`all_busy_or_locked`\|`invariant_violation`\|`pool_timeout`\|`redis_error`\|`epoch_rebuilding`\|`load_shed`\|`active_rider_conflict`) | Tracks claim failures and contention pressure directly. |
-| `routesync_pending_offers` | Gauge | — | Current count of trips in `MATCHED` (offer pending) state, updated by reaper/dispatcher. |
+| `routesync_match_duration_seconds` | Histogram | `result` (`matched`\|`no_driver`\|`rejected_inflight`\|`error`) | End-to-end match latency (buckets: `0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0`). |
+| `routesync_match_total` | Counter | `result` (`matched`\|`no_driver`\|`rejected_inflight`\|`error`) | Match request outcomes. |
+| `routesync_claim_failures_total` | Counter | `reason` (`all_busy_or_locked`\|`invariant_violation`\|`pool_timeout`\|`redis_error`\|`epoch_rebuilding`\|`load_shed`\|`active_rider_conflict`\|`error`) | Claim failures and contention pressure. |
+| `routesync_location_updates_total` | Counter | `result` (`accepted`\|`out_of_order`\|`rejected`) | Location point outcomes. |
+| `routesync_location_batch_size` | Histogram | — | Batch sizes received on `PUT /v1/drivers/location` (buckets: `1, 2, 5, 10, 20, 35, 50`). |
+| `routesync_offers_pending` | Gauge | — | Current count of trips in `MATCHED` state. |
 | `routesync_offer_outcomes_total` | Counter | `outcome` (`accepted`\|`declined`\|`timeout`\|`cancelled`) | Offer conversion and timeout rate. |
-| `routesync_ws_connections_active` | Gauge | `role` (`rider`\|`driver`) | Live WebSocket connection count. |
-| `routesync_ws_dropped_ephemeral_total` | Counter | — | Location frames dropped due to slow clients. |
-| `routesync_ws_slow_client_disconnects_total` | Counter | — | Sockets closed with `1013`. |
+| `routesync_ws_connections` | Gauge | — | Live WebSocket connection count. |
+| `routesync_ws_closed_total` | Counter | `code` (`1001`\|`1013`\|`1011`\|`normal`) | WebSocket close reasons. |
 | `routesync_ws_dispatch_lag_seconds` | Histogram | — | Lag from `trip_events.created_at` to WS enqueue. |
-| `routesync_location_ingest_total` | Counter | `result` (`ok`\|`ignored_ooo`\|`rate_limited`\|`shed_overload`\|`epoch_mismatch`) | Ingestion health and backpressure. |
-| `routesync_stale_reconciled_total` | Counter | `outcome` (`marked_offline`\|`race_skipped_on_trip`\|`on_trip_warned`) | Stale-driver reconciliation activity. |
-| `routesync_redis_epoch_rebuilds_total` | Counter | `reason` (`missing`\|`changed`) | Detects Redis resets/flushes immediately. |
-| `routesync_idempotency_replays_total` | Counter | `status` (`201`\|`409`\|`422`) | Tracks client retry replay volume. |
-| `routesync_pgxpool_*` | Gauge / Counter | — | Acquired, idle, empty-acquire count, acquire wait duration. |
-| Go runtime metrics | Standard | — | Goroutines, heap allocation, GC pause quantiles. |
+| `routesync_outbox_pending` | Gauge | — | Current count of undispatched `trip_events` rows. |
+| `routesync_outbox_dispatch_total` | Counter | `result` (`dispatched`\|`error`) | Outbox dispatch attempts. |
+| `routesync_stale_reconciled_total` | Counter | `outcome` (`marked_offline`\|`skipped`) | Stale-driver reconciliation activity. |
+| `routesync_epoch_rebuilds_total` | Counter | `reason` (`missing`\|`changed`) | Redis epoch rebuild count. |
+| `routesync_idempotency_replays_total` | Counter | `status` (`201`\|`409`\|`422`) | Client retry replay volume. |
+| `routesync_ratelimit_rejections_total` | Counter | — | Per-driver location rate-limit rejections (`429`). |
+| `routesync_db_pool_acquire_timeouts_total` | Counter | — | `pgxpool.Acquire` deadline exceeded count (`503 POOL_TIMEOUT`). |
+| Go runtime & process metrics | Standard | — | `go_goroutines`, heap allocation, GC pause quantiles, CPU/RSS via `client_golang` collectors. |
 
 ---
 

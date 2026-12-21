@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 )
 
 var (
@@ -33,8 +35,10 @@ type CreateParams struct {
 
 // PostgresStore persists riders in PostgreSQL using parameterized queries and bounded timeouts.
 type PostgresStore struct {
-	pool    *pgxpool.Pool
-	timeout time.Duration
+	pool             *pgxpool.Pool
+	timeout          time.Duration
+	acquireTimeout   time.Duration
+	onAcquireTimeout func()
 }
 
 // NewPostgresStore creates a PostgresStore using the given pool and per-query timeout.
@@ -43,13 +47,33 @@ func NewPostgresStore(pool *pgxpool.Pool, queryTimeout time.Duration) *PostgresS
 		queryTimeout = 500 * time.Millisecond
 	}
 	return &PostgresStore{
-		pool:    pool,
-		timeout: queryTimeout,
+		pool:           pool,
+		timeout:        queryTimeout,
+		acquireTimeout: postgres.DefaultPoolAcquireTimeout,
 	}
+}
+
+// WithAcquireTimeout configures the pool acquire deadline and timeout callback.
+func (s *PostgresStore) WithAcquireTimeout(d time.Duration, onTimeout func()) *PostgresStore {
+	if d > 0 {
+		s.acquireTimeout = d
+	}
+	s.onAcquireTimeout = onTimeout
+	return s
+}
+
+func (s *PostgresStore) acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	return postgres.AcquireWithTimeout(ctx, s.pool, s.acquireTimeout, s.onAcquireTimeout)
 }
 
 // Create inserts a new rider.
 func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Rider, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Rider{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -61,7 +85,7 @@ func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Rider, erro
 	`
 
 	var r Rider
-	if err := s.pool.QueryRow(qctx, query, id, p.FullName, p.Email).Scan(&r.ID, &r.FullName, &r.Email, &r.CreatedAt); err != nil {
+	if err := conn.QueryRow(qctx, query, id, p.FullName, p.Email).Scan(&r.ID, &r.FullName, &r.Email, &r.CreatedAt); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return Rider{}, ErrAlreadyExists
@@ -73,6 +97,12 @@ func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Rider, erro
 
 // GetByID returns a single rider by ID.
 func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Rider, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Rider{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -83,7 +113,7 @@ func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Rider, error
 	`
 
 	var r Rider
-	if err := s.pool.QueryRow(qctx, query, id).Scan(&r.ID, &r.FullName, &r.Email, &r.CreatedAt); err != nil {
+	if err := conn.QueryRow(qctx, query, id).Scan(&r.ID, &r.FullName, &r.Email, &r.CreatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Rider{}, ErrNotFound
 		}

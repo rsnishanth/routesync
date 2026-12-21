@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/metrics"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 	"github.com/rsnishanth/routesync/internal/ws"
 )
 
@@ -82,8 +84,10 @@ type Store interface {
 
 // PostgresStore reads and marks trip_events in PostgreSQL with parameterized SQL and bounded timeouts.
 type PostgresStore struct {
-	pool    *pgxpool.Pool
-	timeout time.Duration
+	pool             *pgxpool.Pool
+	timeout          time.Duration
+	acquireTimeout   time.Duration
+	onAcquireTimeout func()
 }
 
 // NewPostgresStore constructs a PostgresStore.
@@ -92,9 +96,41 @@ func NewPostgresStore(pool *pgxpool.Pool, queryTimeout time.Duration) *PostgresS
 		queryTimeout = 500 * time.Millisecond
 	}
 	return &PostgresStore{
-		pool:    pool,
-		timeout: queryTimeout,
+		pool:           pool,
+		timeout:        queryTimeout,
+		acquireTimeout: postgres.DefaultPoolAcquireTimeout,
 	}
+}
+
+// WithAcquireTimeout configures the pool acquire deadline and timeout callback.
+func (s *PostgresStore) WithAcquireTimeout(d time.Duration, onTimeout func()) *PostgresStore {
+	if d > 0 {
+		s.acquireTimeout = d
+	}
+	s.onAcquireTimeout = onTimeout
+	return s
+}
+
+func (s *PostgresStore) acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	return postgres.AcquireWithTimeout(ctx, s.pool, s.acquireTimeout, s.onAcquireTimeout)
+}
+
+// CountUndispatched returns the current number of undispatched trip_events rows.
+func (s *PostgresStore) CountUndispatched(ctx context.Context) (int, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var count int
+	if err := conn.QueryRow(qctx, `SELECT COUNT(*) FROM trip_events WHERE dispatched_at IS NULL`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count undispatched trip_events: %w", err)
+	}
+	return count, nil
 }
 
 // ListUndispatched returns up to limit undispatched trip_events joined with trips metadata,
@@ -103,6 +139,12 @@ func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]Even
 	if limit <= 0 {
 		limit = defaultBatchSize
 	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -116,7 +158,7 @@ func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]Even
 		ORDER BY e.created_at ASC, e.id ASC
 		LIMIT $1
 	`
-	rows, err := s.pool.Query(qctx, query, limit)
+	rows, err := conn.Query(qctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list undispatched trip_events: %w", err)
 	}
@@ -154,6 +196,12 @@ func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]Even
 
 // MarkDispatched sets dispatched_at = NOW() only if the event has not already been dispatched.
 func (s *PostgresStore) MarkDispatched(ctx context.Context, eventID int64) (bool, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -163,7 +211,7 @@ func (s *PostgresStore) MarkDispatched(ctx context.Context, eventID int64) (bool
 		WHERE id = $1
 		  AND dispatched_at IS NULL
 	`
-	tag, err := s.pool.Exec(qctx, query, eventID)
+	tag, err := conn.Exec(qctx, query, eventID)
 	if err != nil {
 		return false, fmt.Errorf("mark trip_event %d dispatched: %w", eventID, err)
 	}
@@ -175,8 +223,14 @@ type Dispatcher struct {
 	store        Store
 	hub          HubSender
 	logger       *slog.Logger
+	metrics      *metrics.Metrics
 	batchSize    int
 	pollInterval time.Duration
+}
+
+// SetMetrics attaches Prometheus metrics to the dispatcher.
+func (d *Dispatcher) SetMetrics(m *metrics.Metrics) {
+	d.metrics = m
 }
 
 // NewDispatcher constructs an outbox Dispatcher.
@@ -231,7 +285,19 @@ func (d *Dispatcher) Run(ctx context.Context) {
 func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 	events, err := d.store.ListUndispatched(ctx, d.batchSize)
 	if err != nil {
+		d.metrics.IncOutboxDispatch("error")
 		return 0, err
+	}
+	if d.metrics != nil {
+		if counter, ok := d.store.(interface {
+			CountUndispatched(context.Context) (int, error)
+		}); ok {
+			if pending, cerr := counter.CountUndispatched(ctx); cerr == nil {
+				d.metrics.SetOutboxPending(pending)
+			}
+		} else {
+			d.metrics.SetOutboxPending(len(events))
+		}
 	}
 
 	marked := 0
@@ -240,6 +306,7 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 
 		riderPayload, err := json.Marshal(buildRiderEvent(ev, driverID))
 		if err != nil {
+			d.metrics.IncOutboxDispatch("error")
 			d.logger.Error("marshal rider trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
 			continue
 		}
@@ -250,6 +317,7 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 		if driverID != nil {
 			driverPayload, err := json.Marshal(buildDriverEvent(ev))
 			if err != nil {
+				d.metrics.IncOutboxDispatch("error")
 				d.logger.Error("marshal driver trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
 				continue
 			}
@@ -266,11 +334,16 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 
 		ok, err := d.store.MarkDispatched(ctx, ev.ID)
 		if err != nil {
+			d.metrics.IncOutboxDispatch("error")
 			d.logger.Warn("mark trip_event dispatched failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
 			continue
 		}
 		if ok {
 			marked++
+			d.metrics.IncOutboxDispatch("dispatched")
+			if riderLive || driverLive {
+				d.metrics.ObserveWSDispatchLag(time.Since(ev.CreatedAt))
+			}
 		}
 	}
 

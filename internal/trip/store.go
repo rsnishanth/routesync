@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/rsnishanth/routesync/internal/location"
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 )
 
 // Status matches the CHECK constraint on trips.status.
@@ -92,8 +93,10 @@ type TransitionResult struct {
 
 // PostgresStore persists trips, trip_events, and idempotency_keys in PostgreSQL.
 type PostgresStore struct {
-	pool    *pgxpool.Pool
-	timeout time.Duration
+	pool             *pgxpool.Pool
+	timeout          time.Duration
+	acquireTimeout   time.Duration
+	onAcquireTimeout func()
 }
 
 // NewPostgresStore creates a PostgresStore using the given pool and per-query timeout.
@@ -102,9 +105,41 @@ func NewPostgresStore(pool *pgxpool.Pool, queryTimeout time.Duration) *PostgresS
 		queryTimeout = 500 * time.Millisecond
 	}
 	return &PostgresStore{
-		pool:    pool,
-		timeout: queryTimeout,
+		pool:           pool,
+		timeout:        queryTimeout,
+		acquireTimeout: postgres.DefaultPoolAcquireTimeout,
 	}
+}
+
+// WithAcquireTimeout configures the pool acquire deadline and timeout callback.
+func (s *PostgresStore) WithAcquireTimeout(d time.Duration, onTimeout func()) *PostgresStore {
+	if d > 0 {
+		s.acquireTimeout = d
+	}
+	s.onAcquireTimeout = onTimeout
+	return s
+}
+
+func (s *PostgresStore) acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	return postgres.AcquireWithTimeout(ctx, s.pool, s.acquireTimeout, s.onAcquireTimeout)
+}
+
+// CountPendingOffers returns the current number of trips in MATCHED (offer pending) state.
+func (s *PostgresStore) CountPendingOffers(ctx context.Context) (int, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	var count int
+	if err := conn.QueryRow(qctx, `SELECT COUNT(*) FROM trips WHERE status = 'MATCHED'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count pending offers: %w", err)
+	}
+	return count, nil
 }
 
 const tripColumns = `id, rider_id, driver_id, status, pickup_lat, pickup_lon, dropoff_lat, dropoff_lon,
@@ -151,6 +186,12 @@ func scanTrip(row pgx.Row) (Trip, error) {
 
 // LookupIdempotency fetches an existing stored response for (riderID, idempotencyKey).
 func (s *PostgresStore) LookupIdempotency(ctx context.Context, riderID uuid.UUID, idempotencyKey string) (IdempotencyRecord, bool, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return IdempotencyRecord{}, false, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -160,7 +201,7 @@ func (s *PostgresStore) LookupIdempotency(ctx context.Context, riderID uuid.UUID
 		WHERE rider_id = $1 AND idempotency_key = $2
 	`
 	var rec IdempotencyRecord
-	err := s.pool.QueryRow(qctx, query, riderID, idempotencyKey).Scan(
+	err = conn.QueryRow(qctx, query, riderID, idempotencyKey).Scan(
 		&rec.RequestHash,
 		&rec.TripID,
 		&rec.ResponseStatus,
@@ -203,6 +244,12 @@ func (s *PostgresStore) ClaimInitialTrip(
 	excluded := []uuid.UUID{}
 	offerMS := offerTTL.Milliseconds()
 	idemSec := idempotencyTTL.Seconds()
+
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, false, err
+	}
+	defer conn.Release()
 
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -298,7 +345,7 @@ func (s *PostgresStore) ClaimInitialTrip(
 		SELECT ` + tripColumns + ` FROM inserted_trip
 	`
 
-	t, err := scanTrip(s.pool.QueryRow(qctx, query,
+	t, err := scanTrip(conn.QueryRow(qctx, query,
 		candIDs, candDists, tripID, riderID,
 		p.PickupLat, p.PickupLng, p.DropoffLat, p.DropoffLng,
 		idempotencyKey, requestHash, excluded, offerMS, idemSec,
@@ -336,6 +383,12 @@ func (s *PostgresStore) RecordNoDriverFound(
 	idempotencyTTL time.Duration,
 ) error {
 	idemSec := idempotencyTTL.Seconds()
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -372,7 +425,7 @@ func (s *PostgresStore) RecordNoDriverFound(
 	`
 
 	var id uuid.UUID
-	err := s.pool.QueryRow(qctx, query,
+	err = conn.QueryRow(qctx, query,
 		tripID, riderID, p.PickupLat, p.PickupLng, p.DropoffLat, p.DropoffLng,
 		idempotencyKey, requestHash, responseBody, idemSec,
 	).Scan(&id)
@@ -410,6 +463,12 @@ func (s *PostgresStore) RematchClaim(
 		candDists[i] = int32(c.DistanceM)
 	}
 	offerMS := offerTTL.Milliseconds()
+
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, false, err
+	}
+	defer conn.Release()
 
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -483,7 +542,7 @@ func (s *PostgresStore) RematchClaim(
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
 
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, candIDs, candDists, tripID, offerMS))
+	t, err := scanTrip(conn.QueryRow(qctx, query, candIDs, candDists, tripID, offerMS))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Trip{}, false, nil
@@ -499,6 +558,12 @@ func (s *PostgresStore) RematchClaim(
 
 // MarkRematchNoDriverFound transitions a REQUESTED trip to NO_DRIVER_FOUND and records trip_events.
 func (s *PostgresStore) MarkRematchNoDriverFound(ctx context.Context, tripID uuid.UUID, reason string) (Trip, bool, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, false, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -526,7 +591,7 @@ func (s *PostgresStore) MarkRematchNoDriverFound(ctx context.Context, tripID uui
 		)
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, tripID, reason))
+	t, err := scanTrip(conn.QueryRow(qctx, query, tripID, reason))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Trip{}, false, nil
@@ -538,11 +603,17 @@ func (s *PostgresStore) MarkRematchNoDriverFound(ctx context.Context, tripID uui
 
 // GetByID returns a single trip by ID.
 func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Trip, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	const query = `SELECT ` + tripColumns + ` FROM trips WHERE id = $1`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, id))
+	t, err := scanTrip(conn.QueryRow(qctx, query, id))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Trip{}, ErrNotFound
@@ -554,6 +625,12 @@ func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Trip, error)
 
 // GetActiveForRider returns the rider's current active trip if any.
 func (s *PostgresStore) GetActiveForRider(ctx context.Context, riderID uuid.UUID) (Trip, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -564,7 +641,7 @@ func (s *PostgresStore) GetActiveForRider(ctx context.Context, riderID uuid.UUID
 		  AND status IN ('REQUESTED', 'MATCHED', 'ACCEPTED', 'IN_PROGRESS')
 		LIMIT 1
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, riderID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, riderID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Trip{}, ErrNotFound
@@ -576,6 +653,12 @@ func (s *PostgresStore) GetActiveForRider(ctx context.Context, riderID uuid.UUID
 
 // GetActiveForDriver returns the driver's current active trip if any.
 func (s *PostgresStore) GetActiveForDriver(ctx context.Context, driverID uuid.UUID) (Trip, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -586,7 +669,7 @@ func (s *PostgresStore) GetActiveForDriver(ctx context.Context, driverID uuid.UU
 		  AND status IN ('MATCHED', 'ACCEPTED', 'IN_PROGRESS')
 		LIMIT 1
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, driverID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, driverID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Trip{}, ErrNotFound
@@ -598,6 +681,12 @@ func (s *PostgresStore) GetActiveForDriver(ctx context.Context, driverID uuid.UU
 
 // AcceptOffer transitions MATCHED -> ACCEPTED in SQL WHERE (checking offer_expires_at > NOW()).
 func (s *PostgresStore) AcceptOffer(ctx context.Context, tripID, driverID uuid.UUID) (Trip, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -626,19 +715,25 @@ func (s *PostgresStore) AcceptOffer(ctx context.Context, tripID, driverID uuid.U
 		)
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, tripID, driverID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, tripID, driverID))
 	if err == nil {
 		return t, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Trip{}, fmt.Errorf("accept offer: %w", err)
 	}
-	return Trip{}, s.classifyDriverTransitionError(qctx, tripID, driverID, StatusMatched, true)
+	return Trip{}, classifyDriverTransitionError(qctx, conn, tripID, driverID, StatusMatched, true)
 }
 
 // DeclineOffer atomically transitions MATCHED -> REQUESTED, appends driverID to excluded_driver_ids,
 // releases the driver to AVAILABLE, and appends trip_events.
 func (s *PostgresStore) DeclineOffer(ctx context.Context, tripID, driverID uuid.UUID) (TransitionResult, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -684,7 +779,7 @@ func (s *PostgresStore) DeclineOffer(ctx context.Context, tripID, driverID uuid.
 		)
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, tripID, driverID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, tripID, driverID))
 	if err == nil {
 		id := driverID
 		return TransitionResult{Trip: t, ReleasedDriverID: &id}, nil
@@ -692,11 +787,17 @@ func (s *PostgresStore) DeclineOffer(ctx context.Context, tripID, driverID uuid.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return TransitionResult{}, fmt.Errorf("decline offer: %w", err)
 	}
-	return TransitionResult{}, s.classifyDriverTransitionError(qctx, tripID, driverID, StatusMatched, false)
+	return TransitionResult{}, classifyDriverTransitionError(qctx, conn, tripID, driverID, StatusMatched, false)
 }
 
 // StartTrip transitions ACCEPTED -> IN_PROGRESS.
 func (s *PostgresStore) StartTrip(ctx context.Context, tripID, driverID uuid.UUID) (Trip, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Trip{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -723,18 +824,24 @@ func (s *PostgresStore) StartTrip(ctx context.Context, tripID, driverID uuid.UUI
 		)
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, tripID, driverID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, tripID, driverID))
 	if err == nil {
 		return t, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return Trip{}, fmt.Errorf("start trip: %w", err)
 	}
-	return Trip{}, s.classifyDriverTransitionError(qctx, tripID, driverID, StatusAccepted, false)
+	return Trip{}, classifyDriverTransitionError(qctx, conn, tripID, driverID, StatusAccepted, false)
 }
 
 // CompleteTrip atomically transitions IN_PROGRESS -> COMPLETED and releases the driver to AVAILABLE.
 func (s *PostgresStore) CompleteTrip(ctx context.Context, tripID, driverID uuid.UUID) (TransitionResult, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -772,7 +879,7 @@ func (s *PostgresStore) CompleteTrip(ctx context.Context, tripID, driverID uuid.
 		)
 		SELECT ` + tripColumns + ` FROM updated_trip
 	`
-	t, err := scanTrip(s.pool.QueryRow(qctx, query, tripID, driverID))
+	t, err := scanTrip(conn.QueryRow(qctx, query, tripID, driverID))
 	if err == nil {
 		id := driverID
 		return TransitionResult{Trip: t, ReleasedDriverID: &id}, nil
@@ -780,12 +887,18 @@ func (s *PostgresStore) CompleteTrip(ctx context.Context, tripID, driverID uuid.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return TransitionResult{}, fmt.Errorf("complete trip: %w", err)
 	}
-	return TransitionResult{}, s.classifyDriverTransitionError(qctx, tripID, driverID, StatusInProgress, false)
+	return TransitionResult{}, classifyDriverTransitionError(qctx, conn, tripID, driverID, StatusInProgress, false)
 }
 
 // CancelTrip allows the owning rider to cancel only in REQUESTED or MATCHED.
 // When cancelling from MATCHED, the assigned driver is released to AVAILABLE in the same transaction.
 func (s *PostgresStore) CancelTrip(ctx context.Context, tripID, riderID uuid.UUID, reason string) (TransitionResult, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -854,7 +967,7 @@ func (s *PostgresStore) CancelTrip(ctx context.Context, tripID, riderID uuid.UUI
 		status       string
 		prevDriverID *uuid.UUID
 	)
-	err := s.pool.QueryRow(qctx, query, tripID, riderID, reasonPtr).Scan(
+	err = conn.QueryRow(qctx, query, tripID, riderID, reasonPtr).Scan(
 		&t.ID, &t.RiderID, &t.DriverID, &status, &t.PickupLat, &t.PickupLng, &t.DropoffLat, &t.DropoffLng,
 		&t.PickupDistanceM, &t.IdempotencyKey, &t.MatchAttempts, &t.ExcludedDriverIDs, &t.OfferExpiresAt,
 		&t.CancelledBy, &t.CancelReason, &t.Version, &t.RequestedAt, &t.MatchedAt, &t.AcceptedAt, &t.StartedAt,
@@ -870,7 +983,7 @@ func (s *PostgresStore) CancelTrip(ctx context.Context, tripID, riderID uuid.UUI
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return TransitionResult{}, fmt.Errorf("cancel trip: %w", err)
 	}
-	return TransitionResult{}, s.classifyRiderCancelError(qctx, tripID, riderID)
+	return TransitionResult{}, classifyRiderCancelError(qctx, conn, tripID, riderID)
 }
 
 // ListExpiredOfferIDs returns IDs of MATCHED trips whose offer_expires_at <= NOW().
@@ -878,6 +991,12 @@ func (s *PostgresStore) ListExpiredOfferIDs(ctx context.Context, limit int) ([]u
 	if limit <= 0 {
 		limit = 100
 	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -889,7 +1008,7 @@ func (s *PostgresStore) ListExpiredOfferIDs(ctx context.Context, limit int) ([]u
 		ORDER BY offer_expires_at ASC
 		LIMIT $1
 	`
-	rows, err := s.pool.Query(qctx, query, limit)
+	rows, err := conn.Query(qctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list expired offers: %w", err)
 	}
@@ -910,6 +1029,12 @@ func (s *PostgresStore) ListExpiredOfferIDs(ctx context.Context, limit int) ([]u
 // offer_expires_at <= NOW() in SQL WHERE), marks the unresponsive driver OFFLINE, appends
 // the driver to excluded_driver_ids, and records trip_events.
 func (s *PostgresStore) ExpireOffer(ctx context.Context, tripID uuid.UUID) (TransitionResult, bool, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return TransitionResult{}, false, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -973,7 +1098,7 @@ func (s *PostgresStore) ExpireOffer(ctx context.Context, tripID uuid.UUID) (Tran
 		status       string
 		prevDriverID *uuid.UUID
 	)
-	err := s.pool.QueryRow(qctx, query, tripID).Scan(
+	err = conn.QueryRow(qctx, query, tripID).Scan(
 		&t.ID, &t.RiderID, &t.DriverID, &status, &t.PickupLat, &t.PickupLng, &t.DropoffLat, &t.DropoffLng,
 		&t.PickupDistanceM, &t.IdempotencyKey, &t.MatchAttempts, &t.ExcludedDriverIDs, &t.OfferExpiresAt,
 		&t.CancelledBy, &t.CancelReason, &t.Version, &t.RequestedAt, &t.MatchedAt, &t.AcceptedAt, &t.StartedAt,
@@ -997,6 +1122,12 @@ func (s *PostgresStore) CleanupExpiredIdempotencyKeys(ctx context.Context, limit
 	if limit <= 0 {
 		limit = 1000
 	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -1009,21 +1140,21 @@ func (s *PostgresStore) CleanupExpiredIdempotencyKeys(ctx context.Context, limit
 			LIMIT $1
 		)
 	`
-	tag, err := s.pool.Exec(qctx, query, limit)
+	tag, err := conn.Exec(qctx, query, limit)
 	if err != nil {
 		return 0, fmt.Errorf("cleanup expired idempotency keys: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }
 
-func (s *PostgresStore) classifyDriverTransitionError(ctx context.Context, tripID, driverID uuid.UUID, required Status, checkExpiry bool) error {
+func classifyDriverTransitionError(ctx context.Context, conn *pgxpool.Conn, tripID, driverID uuid.UUID, required Status, checkExpiry bool) error {
 	const query = `SELECT status, driver_id, offer_expires_at FROM trips WHERE id = $1`
 	var (
 		status    string
 		curDriver *uuid.UUID
 		expiresAt *time.Time
 	)
-	if err := s.pool.QueryRow(ctx, query, tripID).Scan(&status, &curDriver, &expiresAt); err != nil {
+	if err := conn.QueryRow(ctx, query, tripID).Scan(&status, &curDriver, &expiresAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -1038,10 +1169,10 @@ func (s *PostgresStore) classifyDriverTransitionError(ctx context.Context, tripI
 	return ErrInvalidTripState
 }
 
-func (s *PostgresStore) classifyRiderCancelError(ctx context.Context, tripID, riderID uuid.UUID) error {
+func classifyRiderCancelError(ctx context.Context, conn *pgxpool.Conn, tripID, riderID uuid.UUID) error {
 	const query = `SELECT rider_id FROM trips WHERE id = $1`
 	var owner uuid.UUID
-	if err := s.pool.QueryRow(ctx, query, tripID).Scan(&owner); err != nil {
+	if err := conn.QueryRow(ctx, query, tripID).Scan(&owner); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

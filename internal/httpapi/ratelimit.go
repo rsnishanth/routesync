@@ -11,11 +11,19 @@ import (
 
 // DriverRateLimiter enforces an in-memory per-driver token bucket.
 type DriverRateLimiter struct {
-	mu      sync.Mutex
-	rps     float64
-	burst   float64
-	now     func() time.Time
-	buckets map[string]*tokenBucket
+	mu       sync.Mutex
+	rps      float64
+	burst    float64
+	now      func() time.Time
+	buckets  map[string]*tokenBucket
+	onReject func()
+}
+
+// SetOnReject sets an optional callback invoked whenever a request is rejected with 429.
+func (l *DriverRateLimiter) SetOnReject(fn func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onReject = fn
 }
 
 type tokenBucket struct {
@@ -76,6 +84,12 @@ func (l *DriverRateLimiter) Middleware(keyFn func(*gin.Context) string) gin.Hand
 	return func(c *gin.Context) {
 		key := keyFn(c)
 		if key == "" || !l.Allow(key) {
+			l.mu.Lock()
+			cb := l.onReject
+			l.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
 			c.Writer.Header().Set("Retry-After", "1")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many requests; slow down and retry")
 			return

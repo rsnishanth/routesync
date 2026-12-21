@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rsnishanth/routesync/internal/auth"
+	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
 const defaultWriteTimeout = 5 * time.Second
@@ -29,12 +30,18 @@ type ClientConfig struct {
 
 // Hub maintains active WebSocket connections for a single RouteSync instance.
 type Hub struct {
-	logger *slog.Logger
-	cfg    ClientConfig
+	logger  *slog.Logger
+	metrics *metrics.Metrics
+	cfg     ClientConfig
 
 	mu      sync.RWMutex
 	clients map[UserKey]map[uuid.UUID]*Client
 	wg      sync.WaitGroup
+}
+
+// SetMetrics attaches Prometheus metrics to the WebSocket hub.
+func (h *Hub) SetMetrics(m *metrics.Metrics) {
+	h.metrics = m
 }
 
 // NewHub constructs an in-process WebSocket Hub.
@@ -252,6 +259,7 @@ func (h *Hub) register(c *Client) {
 		h.clients[c.key] = bucket
 	}
 	bucket[c.connID] = c
+	h.metrics.SetWSConnections(h.countLocked())
 	h.logger.Info("ws client connected", "role", string(c.key.Role), "user_id", c.key.ID.String())
 }
 
@@ -268,12 +276,35 @@ func (h *Hub) unregister(c *Client) {
 			delete(h.clients, c.key)
 		}
 	}
+	h.metrics.SetWSConnections(h.countLocked())
 	h.logger.Info("ws client disconnected", "role", string(c.key.Role), "user_id", c.key.ID.String())
+}
+
+func (h *Hub) countLocked() int {
+	total := 0
+	for _, bucket := range h.clients {
+		total += len(bucket)
+	}
+	return total
+}
+
+func wsCloseCodeLabel(code websocket.StatusCode) string {
+	switch code {
+	case websocket.StatusGoingAway:
+		return "1001"
+	case websocket.StatusTryAgainLater:
+		return "1013"
+	case websocket.StatusInternalError:
+		return "1011"
+	default:
+		return "normal"
+	}
 }
 
 func (c *Client) close(code websocket.StatusCode, reason string) {
 	c.closeOnce.Do(func() {
 		close(c.done)
+		c.hub.metrics.IncWSClosed(wsCloseCodeLabel(code))
 		if reason == "pong timeout" {
 			_ = c.conn.CloseNow()
 			return

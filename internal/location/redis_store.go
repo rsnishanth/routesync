@@ -15,6 +15,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/rsnishanth/routesync/internal/driver"
+	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
 const (
@@ -174,6 +175,7 @@ type RedisStore struct {
 	client    *goredis.Client
 	onTrip    OnTripLister
 	logger    *slog.Logger
+	metrics   *metrics.Metrics
 	opTimeout time.Duration
 	now       func() time.Time
 
@@ -205,6 +207,11 @@ func NewRedisStore(client *goredis.Client, onTrip OnTripLister, logger *slog.Log
 		opTimeout: opTimeout,
 		now:       time.Now,
 	}
+}
+
+// SetMetrics attaches Prometheus metrics to the Redis location store.
+func (s *RedisStore) SetMetrics(m *metrics.Metrics) {
+	s.metrics = m
 }
 
 // Initialize runs on cold start before /readyz returns 200:
@@ -454,6 +461,7 @@ func (s *RedisStore) rebuildEpoch(ctx context.Context, failedEpoch, reason strin
 	}
 
 	s.setExpectedEpoch(newEpoch)
+	s.metrics.IncEpochRebuild(reason)
 	s.logger.Warn("redis epoch rebuilt",
 		"reason", reason,
 		"epoch", newEpoch,

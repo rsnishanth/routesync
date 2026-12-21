@@ -19,6 +19,7 @@ import (
 	"github.com/rsnishanth/routesync/internal/driver"
 	"github.com/rsnishanth/routesync/internal/httpapi"
 	"github.com/rsnishanth/routesync/internal/location"
+	"github.com/rsnishanth/routesync/internal/metrics"
 	"github.com/rsnishanth/routesync/internal/observability"
 	"github.com/rsnishanth/routesync/internal/outbox"
 	"github.com/rsnishanth/routesync/internal/platform/postgres"
@@ -43,6 +44,7 @@ func run() error {
 
 	instanceID := uuid.NewString()
 	logger := observability.NewLogger(os.Stdout, cfg.LogLevel, instanceID)
+	m := metrics.New()
 
 	signer, err := auth.NewHMACSigner([]byte(cfg.AuthHMACSecret), auth.DefaultTokenTTL)
 	if err != nil {
@@ -78,8 +80,9 @@ func run() error {
 		logger.Info("redis client closed")
 	}()
 
-	driverStore := driver.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	driverStore := driver.NewPostgresStore(pgPool, cfg.DBQueryTimeout).WithAcquireTimeout(cfg.PoolAcquireTimeout, m.IncDBPoolAcquireTimeout)
 	locationStore := location.NewRedisStore(redisClient, driverStore, logger, cfg.RedisOpTimeout)
+	locationStore.SetMetrics(m)
 	if err := locationStore.Initialize(ctx); err != nil {
 		return fmt.Errorf("init location store: %w", err)
 	}
@@ -100,14 +103,15 @@ func run() error {
 	}()
 
 	reconciler := location.NewReconciler(driverStore, locationStore, logger, cfg.ReconcileInterval, cfg.StaleDriverTTL)
+	reconciler.SetMetrics(m)
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
 		reconciler.Run(ctx)
 	}()
 
-	riderStore := rider.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
-	tripStore := trip.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	riderStore := rider.NewPostgresStore(pgPool, cfg.DBQueryTimeout).WithAcquireTimeout(cfg.PoolAcquireTimeout, m.IncDBPoolAcquireTimeout)
+	tripStore := trip.NewPostgresStore(pgPool, cfg.DBQueryTimeout).WithAcquireTimeout(cfg.PoolAcquireTimeout, m.IncDBPoolAcquireTimeout)
 	tripService := trip.NewService(tripStore, locationStore, logger, trip.Config{
 		MatchRadiusKM:         cfg.MatchRadiusKM,
 		MatchRadiusExpandedKM: cfg.MatchRadiusExpandedKM,
@@ -118,6 +122,7 @@ func run() error {
 		OfferReaperInterval:   cfg.OfferReaperInterval,
 		IdempotencyTTL:        cfg.IdempotencyTTL,
 	})
+	tripService.SetMetrics(m)
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -135,8 +140,10 @@ func run() error {
 		PingInterval: cfg.WSPingInterval,
 		PongTimeout:  cfg.WSPongTimeout,
 	})
-	outboxStore := outbox.NewPostgresStore(pgPool, cfg.DBQueryTimeout)
+	wsHub.SetMetrics(m)
+	outboxStore := outbox.NewPostgresStore(pgPool, cfg.DBQueryTimeout).WithAcquireTimeout(cfg.PoolAcquireTimeout, m.IncDBPoolAcquireTimeout)
 	outboxDispatcher := outbox.NewDispatcher(outboxStore, wsHub, logger, cfg.OutboxBatch, cfg.OutboxPollInterval)
+	outboxDispatcher.SetMetrics(m)
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -156,6 +163,7 @@ func run() error {
 		LocationIngestor:   locationStore,
 		AvailSync:          locationStore,
 		RateLimiter:        rateLimiter,
+		Metrics:            m,
 		LocationMaxBatch:   cfg.LocationMaxBatch,
 		MaxInflightMatches: cfg.MaxInflightMatches,
 	})
@@ -169,11 +177,7 @@ func run() error {
 	}
 
 	metricsMux := http.NewServeMux()
-	metricsMux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("# RouteSync metrics scaffold\n"))
-	})
+	metricsMux.Handle("/metrics", m.Handler())
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr(),
 		Handler:           metricsMux,

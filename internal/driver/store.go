@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/rsnishanth/routesync/internal/platform/postgres"
 )
 
 // AvailabilityStatus matches the CHECK constraint on drivers.availability_status.
@@ -49,8 +51,10 @@ type CreateParams struct {
 
 // PostgresStore persists drivers in PostgreSQL using parameterized queries and bounded timeouts.
 type PostgresStore struct {
-	pool    *pgxpool.Pool
-	timeout time.Duration
+	pool             *pgxpool.Pool
+	timeout          time.Duration
+	acquireTimeout   time.Duration
+	onAcquireTimeout func()
 }
 
 // NewPostgresStore creates a PostgresStore using the given pool and per-query timeout.
@@ -59,13 +63,33 @@ func NewPostgresStore(pool *pgxpool.Pool, queryTimeout time.Duration) *PostgresS
 		queryTimeout = 500 * time.Millisecond
 	}
 	return &PostgresStore{
-		pool:    pool,
-		timeout: queryTimeout,
+		pool:           pool,
+		timeout:        queryTimeout,
+		acquireTimeout: postgres.DefaultPoolAcquireTimeout,
 	}
+}
+
+// WithAcquireTimeout configures the pool acquire deadline and timeout callback.
+func (s *PostgresStore) WithAcquireTimeout(d time.Duration, onTimeout func()) *PostgresStore {
+	if d > 0 {
+		s.acquireTimeout = d
+	}
+	s.onAcquireTimeout = onTimeout
+	return s
+}
+
+func (s *PostgresStore) acquire(ctx context.Context) (*pgxpool.Conn, error) {
+	return postgres.AcquireWithTimeout(ctx, s.pool, s.acquireTimeout, s.onAcquireTimeout)
 }
 
 // Create inserts a new driver starting in OFFLINE status.
 func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Driver, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Driver{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -76,7 +100,7 @@ func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Driver, err
 		RETURNING id, full_name, vehicle_plate, availability_status, active_trip_id, last_seen_at, version, created_at, updated_at
 	`
 
-	d, err := scanDriver(s.pool.QueryRow(qctx, query, id, p.FullName, p.VehiclePlate))
+	d, err := scanDriver(conn.QueryRow(qctx, query, id, p.FullName, p.VehiclePlate))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -89,6 +113,12 @@ func (s *PostgresStore) Create(ctx context.Context, p CreateParams) (Driver, err
 
 // GetByID returns a single driver by ID.
 func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Driver, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Driver{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -98,7 +128,7 @@ func (s *PostgresStore) GetByID(ctx context.Context, id uuid.UUID) (Driver, erro
 		WHERE id = $1
 	`
 
-	d, err := scanDriver(s.pool.QueryRow(qctx, query, id))
+	d, err := scanDriver(conn.QueryRow(qctx, query, id))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Driver{}, ErrNotFound
@@ -115,6 +145,12 @@ func (s *PostgresStore) SetAvailability(ctx context.Context, id uuid.UUID, statu
 		return Driver{}, ErrInvalidStatus
 	}
 
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return Driver{}, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -129,7 +165,7 @@ func (s *PostgresStore) SetAvailability(ctx context.Context, id uuid.UUID, statu
 		RETURNING id, full_name, vehicle_plate, availability_status, active_trip_id, last_seen_at, version, created_at, updated_at
 	`
 
-	d, err := scanDriver(s.pool.QueryRow(qctx, updateQuery, id, string(status)))
+	d, err := scanDriver(conn.QueryRow(qctx, updateQuery, id, string(status)))
 	if err == nil {
 		return d, nil
 	}
@@ -140,7 +176,7 @@ func (s *PostgresStore) SetAvailability(ctx context.Context, id uuid.UUID, statu
 	// Distinguish 404 (not found) from 409 (driver is ON_TRIP).
 	const existsQuery = `SELECT availability_status FROM drivers WHERE id = $1`
 	var current string
-	if checkErr := s.pool.QueryRow(qctx, existsQuery, id).Scan(&current); checkErr != nil {
+	if checkErr := conn.QueryRow(qctx, existsQuery, id).Scan(&current); checkErr != nil {
 		if errors.Is(checkErr, pgx.ErrNoRows) {
 			return Driver{}, ErrNotFound
 		}
@@ -158,6 +194,12 @@ type AvailableDriverSummary struct {
 
 // ListOnTripIDs returns the IDs of all drivers currently in ON_TRIP status.
 func (s *PostgresStore) ListOnTripIDs(ctx context.Context) ([]uuid.UUID, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -168,7 +210,7 @@ func (s *PostgresStore) ListOnTripIDs(ctx context.Context) ([]uuid.UUID, error) 
 		ORDER BY id
 	`
 
-	rows, err := s.pool.Query(qctx, query)
+	rows, err := conn.Query(qctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("list ON_TRIP drivers: %w", err)
 	}
@@ -195,13 +237,16 @@ func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, 
 		limit = 500
 	}
 
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
-	var (
-		rows pgx.Rows
-		err  error
-	)
+	var rows pgx.Rows
 	switch {
 	case !hasCursor:
 		const query = `
@@ -211,7 +256,7 @@ func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, 
 			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
 			LIMIT $1
 		`
-		rows, err = s.pool.Query(qctx, query, limit)
+		rows, err = conn.Query(qctx, query, limit)
 	case afterLastSeen == nil:
 		const query = `
 			SELECT id, last_seen_at, updated_at
@@ -221,7 +266,7 @@ func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, 
 			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
 			LIMIT $2
 		`
-		rows, err = s.pool.Query(qctx, query, afterID, limit)
+		rows, err = conn.Query(qctx, query, afterID, limit)
 	default:
 		const query = `
 			SELECT id, last_seen_at, updated_at
@@ -231,7 +276,7 @@ func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, 
 			ORDER BY last_seen_at ASC NULLS FIRST, id ASC
 			LIMIT $3
 		`
-		rows, err = s.pool.Query(qctx, query, *afterLastSeen, afterID, limit)
+		rows, err = conn.Query(qctx, query, *afterLastSeen, afterID, limit)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("list AVAILABLE drivers batch: %w", err)
@@ -261,6 +306,12 @@ func (s *PostgresStore) UpdateLastSeenBatch(ctx context.Context, ids []uuid.UUID
 		return fmt.Errorf("ids and seenAt length mismatch: %d != %d", len(ids), len(seenAt))
 	}
 
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
@@ -271,7 +322,7 @@ func (s *PostgresStore) UpdateLastSeenBatch(ctx context.Context, ids []uuid.UUID
 		WHERE d.id = u.id
 		  AND (d.last_seen_at IS NULL OR d.last_seen_at < u.seen_at)
 	`
-	if _, err := s.pool.Exec(qctx, query, ids, seenAt); err != nil {
+	if _, err := conn.Exec(qctx, query, ids, seenAt); err != nil {
 		return fmt.Errorf("update driver last_seen_at batch: %w", err)
 	}
 	return nil
@@ -283,6 +334,12 @@ func (s *PostgresStore) MarkStaleOffline(ctx context.Context, ids []uuid.UUID) (
 	if len(ids) == 0 {
 		return 0, nil
 	}
+
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
 
 	qctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -296,7 +353,7 @@ func (s *PostgresStore) MarkStaleOffline(ctx context.Context, ids []uuid.UUID) (
 		  AND availability_status = 'AVAILABLE'
 		  AND active_trip_id IS NULL
 	`
-	tag, err := s.pool.Exec(qctx, query, ids)
+	tag, err := conn.Exec(qctx, query, ids)
 	if err != nil {
 		return 0, fmt.Errorf("mark stale drivers OFFLINE: %w", err)
 	}

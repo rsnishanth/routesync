@@ -25,6 +25,7 @@ const (
 	defaultRedisOpTimeout         = 50 * time.Millisecond
 	defaultDBQueryTimeout         = 500 * time.Millisecond
 	defaultDBConnectTimeout       = 5 * time.Second
+	defaultPoolAcquireTimeout     = 150 * time.Millisecond
 	defaultMatchRadiusKM          = 5.0
 	defaultMatchRadiusExpandedKM  = 10.0
 	defaultMatchCandidateCount    = 25
@@ -59,6 +60,7 @@ type Config struct {
 	RedisOpTimeout         time.Duration
 	DBQueryTimeout         time.Duration
 	DBConnectTimeout       time.Duration
+	PoolAcquireTimeout     time.Duration
 	MatchRadiusKM          float64
 	MatchRadiusExpandedKM  float64
 	MatchCandidateCount    int
@@ -169,6 +171,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	poolAcquireTimeout, err := parseDuration(lookup, "POOL_ACQUIRE_TIMEOUT", defaultPoolAcquireTimeout)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	matchRadiusKM, err := parsePositiveFloat(lookup, "MATCH_RADIUS_KM", defaultMatchRadiusKM)
 	if err != nil {
 		errs = append(errs, err)
@@ -263,6 +270,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		RedisOpTimeout:         redisOpTimeout,
 		DBQueryTimeout:         dbQueryTimeout,
 		DBConnectTimeout:       dbConnectTimeout,
+		PoolAcquireTimeout:     poolAcquireTimeout,
 		MatchRadiusKM:          matchRadiusKM,
 		MatchRadiusExpandedKM:  matchRadiusExpandedKM,
 		MatchCandidateCount:    matchCandidateCount,

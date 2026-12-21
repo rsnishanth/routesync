@@ -569,3 +569,57 @@ Each record captures the context, chosen decision, alternatives rejected (and wh
 - **Consequences:**
   - **+** Stateless reconnect semantics anchored to PostgreSQL truth.
   - **−** Reconnecting clients make one REST call to resync.
+
+---
+
+## ADR-039: Prometheus Metrics via `client_golang` on Dedicated `/metrics` Port
+
+- **Status:** Accepted (Phase 6; refines `ADR-018` & `ADR-023`)
+- **Context:** Phase 6 needs quantitative latency, error, contention, WebSocket, outbox, and pool-saturation visibility without risking high-cardinality explosions or exposing `pprof` on the metrics port.
+- **Decision:** Use `github.com/prometheus/client_golang` with a dedicated registry served on `METRICS_PORT` (`9090`) at `/metrics` only (no `pprof`). Register the unified `routesync_` metric set (see `open-questions.md` `P6-1`), using `result` as the single label on `routesync_match_duration_seconds`, dropping `routesync_ws_dropped_ephemeral_total`, and including the Go runtime and process collectors (`go_goroutines` powers the T7 leak check). Never use `driver_id`, `trip_id`, or `rider_id` as labels.
+- **Alternatives Considered:**
+  - *OpenTelemetry collector stack:* Rejected for v1 operational simplicity.
+  - *Adding duplicate aliases or `pprof` handlers:* Rejected to keep scraping clean and obey the `/metrics`-only rule.
+- **Consequences:**
+  - **+** Bounded label cardinality, zero debug endpoints exposed, and direct visibility into Phase 6 gates.
+  - **−** Callers must check `go_goroutines` before process shutdown rather than attaching `pprof`.
+
+---
+
+## ADR-040: `pgxpool` Acquire Timeout (`POOL_ACQUIRE_TIMEOUT=150ms`)
+
+- **Status:** Accepted (Phase 6; resolves deferred `P2-8`/`P3-8`/`P4-8`)
+- **Context:** `pgxpool.Config` has no built-in `AcquireTimeout` field. Under heavy bursts or a paused database, waiting the full `DB_QUERY_TIMEOUT` (`500ms`) for a connection hides pool saturation from query slowness and delays fail-fast load shedding.
+- **Decision:** Enforce `POOL_ACQUIRE_TIMEOUT=150ms` by wrapping `pool.Acquire(acqCtx)` with `context.WithTimeout(ctx, poolAcquireTimeout)` in a shared helper (`internal/platform/postgres`). Classify an error as a pool acquire timeout **only** when `pool.Acquire` itself returns `context.DeadlineExceeded`; map it to HTTP `503` (`POOL_TIMEOUT`, `Retry-After: 1`) and increment `routesync_db_pool_acquire_timeouts_total`. Query execution timeouts retain their existing behavior and do not increment that counter.
+- **Alternatives Considered:**
+  - *Relying on PostgreSQL `statement_timeout`:* Rejected; does not bound client-side wait time inside `pgxpool`.
+  - *Single timeout covering acquire + query:* Rejected; conflates connection wait with SQL execution time.
+- **Consequences:**
+  - **+** Clean, testable distinction between pool starvation and slow queries.
+  - **−** Slight boilerplate to acquire/release connections through the shared helper.
+
+---
+
+## ADR-041: Cross-Platform Go Load & Chaos Harness (`cmd/loadtest` & `scripts/chaos`)
+
+- **Status:** Accepted (Phase 6)
+- **Context:** Verification needs to run reproducibly on both Windows and Linux without requiring developers to install third-party load generators (`k6`, `wrk`, `vegeta`) or bash-only scripts.
+- **Decision:** Implement `cmd/loadtest` in pure Go (supporting profiles `t1`–`t4` and `t7`) using HMAC token minting, HTTP keep-alive pools, `coder/websocket`, exact HDR-free percentile calculation, and JSON result output. Implement `scripts/chaos` as a Go CLI driving `docker compose stop`/`start`/`pause`/`unpause` and Redis `DEL routesync:epoch` for `T5` and `T6`, with zero hardcoded host paths.
+- **Alternatives Considered:**
+  - *Shell scripts (`curl` / `bash`) or `k6`:* Rejected due to poor Windows PowerShell parity and extra runtime dependencies.
+- **Consequences:**
+  - **+** Single toolchain (`go run`) works identically on Windows and Linux and speaks RouteSync's exact auth/WS protocol.
+  - **−** Minor maintenance of custom load-driver code inside the repo.
+
+---
+
+## ADR-042: Containerized Service & Shared-Host Benchmark Rig
+
+- **Status:** Accepted (Phase 6)
+- **Context:** Reproducible benchmarks require a multi-stage container image with pinned resource limits and explicit documentation of the execution environment.
+- **Decision:** Build RouteSync with a multi-stage `Dockerfile` (Go builder → Alpine runtime, non-root user, no secrets baked in). Run `routesync` in `deploy/docker-compose.yml` with `2.0` CPUs and `512M` RAM (`stop_grace_period: 20s`, `depends_on` healthy `postgres` and `redis`), keeping `postgres` (`1.0` CPU, `512M`) and `redis` (`0.5` CPU, `256M`) unchanged. Run `cmd/loadtest` on the host, record CPU, RAM, OS, Docker version, and Go version in `docs/benchmarks/results.md`, and explicitly note that a shared host affects absolute latency.
+- **Alternatives Considered:**
+  - *Running RouteSync directly on the host during benchmarks:* Rejected; lacks enforced CPU/RAM limits and doesn't exercise the container image or `SIGTERM` behavior.
+- **Consequences:**
+  - **+** Tests the exact production-shaped container with pinned cgroup limits.
+  - **−** Host-side load generator shares CPU/memory with Docker Desktop / VM, impacting absolute tail latency.
