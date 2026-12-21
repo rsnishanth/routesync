@@ -72,6 +72,15 @@ func run() error {
 		pgPool.Close()
 		logger.Info("postgres pool closed")
 	}()
+	m.RegisterDBPoolStats(func() metrics.DBPoolStats {
+		st := pgPool.Stat()
+		return metrics.DBPoolStats{
+			AcquiredConns: st.AcquiredConns(),
+			IdleConns:     st.IdleConns(),
+			TotalConns:    st.TotalConns(),
+			MaxConns:      st.MaxConns(),
+		}
+	})
 
 	redisClient, err := redisplatform.New(ctx, redisplatform.Config{
 		Addr: cfg.RedisAddr,

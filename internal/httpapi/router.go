@@ -46,7 +46,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	r.Use(requestIDMiddleware())
 	r.Use(maxBodyBytesMiddleware(defaultMaxBodyBytes))
 	r.Use(requestTimeoutMiddleware(defaultRequestTimeout))
-	r.Use(requestLogger(deps.Logger))
+	r.Use(requestLogger(deps.Logger, deps.Metrics))
 
 	h := &healthHandler{
 		logger:   deps.Logger,
@@ -156,16 +156,21 @@ func requestTimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {
 	}
 }
 
-func requestLogger(logger *slog.Logger) gin.HandlerFunc {
+func requestLogger(logger *slog.Logger, m *metrics.Metrics) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
+		elapsed := time.Since(start)
+		route := c.FullPath()
+		if route != "/v1/ws" {
+			m.ObserveHTTPRequest(c.Request.Method, route, c.Writer.Status(), elapsed)
+		}
 		logger.Info("http request",
 			"request_id", getRequestID(c),
 			"method", c.Request.Method,
 			"path", c.Request.URL.Path,
 			"status", c.Writer.Status(),
-			"duration_ms", time.Since(start).Milliseconds(),
+			"duration_ms", elapsed.Milliseconds(),
 		)
 	}
 }

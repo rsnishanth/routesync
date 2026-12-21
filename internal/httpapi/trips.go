@@ -358,7 +358,9 @@ func (h *tripHandler) cancelTrip(c *gin.Context) {
 		h.writeTransitionError(c, tripID, "cancel trip", err)
 		return
 	}
-	h.metrics.IncOfferOutcome("cancelled")
+	if t.DriverID != nil {
+		h.metrics.IncOfferOutcome("cancelled")
+	}
 	if redisErr != nil {
 		h.logger.Error("cancel trip redis sync failed", "request_id", getRequestID(c), "trip_id", tripID.String(), "error", redisErr)
 		c.Writer.Header().Set("Retry-After", "1")

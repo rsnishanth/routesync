@@ -32,6 +32,16 @@ type Metrics struct {
 	IdempotencyReplays    *prometheus.CounterVec
 	RateLimitRejections   prometheus.Counter
 	DBPoolAcquireTimeouts prometheus.Counter
+	HTTPRequestsTotal     *prometheus.CounterVec
+	HTTPRequestDuration   *prometheus.HistogramVec
+}
+
+// DBPoolStats holds a point-in-time snapshot of PostgreSQL connection pool counts.
+type DBPoolStats struct {
+	AcquiredConns int32
+	IdleConns     int32
+	TotalConns    int32
+	MaxConns      int32
 }
 
 // New constructs and registers all canonical RouteSync metrics plus Go runtime and process collectors.
@@ -115,6 +125,15 @@ func New() *Metrics {
 			Name: "routesync_db_pool_acquire_timeouts_total",
 			Help: "Total pgxpool.Acquire calls that exceeded POOL_ACQUIRE_TIMEOUT.",
 		}),
+		HTTPRequestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "routesync_http_requests_total",
+			Help: "Total HTTP requests by method, route template, and status code.",
+		}, []string{"method", "route", "status"}),
+		HTTPRequestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "routesync_http_request_duration_seconds",
+			Help:    "HTTP request latency in seconds by method and route template.",
+			Buckets: []float64{0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5},
+		}, []string{"method", "route"}),
 	}
 
 	reg.MustRegister(
@@ -135,6 +154,8 @@ func New() *Metrics {
 		m.IdempotencyReplays,
 		m.RateLimitRejections,
 		m.DBPoolAcquireTimeouts,
+		m.HTTPRequestsTotal,
+		m.HTTPRequestDuration,
 	)
 
 	// Pre-initialize bounded label series so /metrics exposes every series immediately on boot.
@@ -314,4 +335,41 @@ func (m *Metrics) IncIdempotencyReplay(status int) {
 		return
 	}
 	m.IdempotencyReplays.WithLabelValues(strconv.Itoa(status)).Inc()
+}
+
+// ObserveHTTPRequest records HTTP request count and duration using bounded route templates.
+func (m *Metrics) ObserveHTTPRequest(method, route string, status int, d time.Duration) {
+	if m == nil {
+		return
+	}
+	if route == "" {
+		route = "unmatched"
+	}
+	m.HTTPRequestsTotal.WithLabelValues(method, route, strconv.Itoa(status)).Inc()
+	m.HTTPRequestDuration.WithLabelValues(method, route).Observe(d.Seconds())
+}
+
+// RegisterDBPoolStats registers live Prometheus gauges for PostgreSQL pool utilization.
+func (m *Metrics) RegisterDBPoolStats(statFn func() DBPoolStats) {
+	if m == nil || statFn == nil {
+		return
+	}
+	m.Registry.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "routesync_db_pool_acquired_conns",
+			Help: "Currently acquired PostgreSQL pool connections.",
+		}, func() float64 { return float64(statFn().AcquiredConns) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "routesync_db_pool_idle_conns",
+			Help: "Currently idle PostgreSQL pool connections.",
+		}, func() float64 { return float64(statFn().IdleConns) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "routesync_db_pool_total_conns",
+			Help: "Total PostgreSQL pool connections.",
+		}, func() float64 { return float64(statFn().TotalConns) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "routesync_db_pool_max_conns",
+			Help: "Configured maximum PostgreSQL pool connections.",
+		}, func() float64 { return float64(statFn().MaxConns) }),
+	)
 }

@@ -5,6 +5,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+
+	"github.com/rsnishanth/routesync/internal/observability"
 )
 
 const (
@@ -27,6 +29,7 @@ func requestIDMiddleware() gin.HandlerFunc {
 		reqID := uuid.NewString()
 		c.Set(requestIDKey, reqID)
 		c.Writer.Header().Set(requestIDHeader, reqID)
+		c.Request = c.Request.WithContext(observability.WithRequestID(c.Request.Context(), reqID))
 		c.Next()
 	}
 }
