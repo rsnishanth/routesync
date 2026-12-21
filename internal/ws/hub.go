@@ -21,11 +21,13 @@ type UserKey struct {
 	ID   uuid.UUID
 }
 
-// ClientConfig tunes per-connection buffering and ping/pong heartbeats.
+// ClientConfig tunes per-connection buffering, ping/pong heartbeats, and connection caps.
 type ClientConfig struct {
-	SendBuffer   int
-	PingInterval time.Duration
-	PongTimeout  time.Duration
+	SendBuffer      int
+	PingInterval    time.Duration
+	PongTimeout     time.Duration
+	MaxConnsPerUser int
+	MaxTotalConns   int
 }
 
 // Hub maintains active WebSocket connections for a single RouteSync instance.
@@ -54,6 +56,12 @@ func NewHub(logger *slog.Logger, cfg ClientConfig) *Hub {
 	}
 	if cfg.PongTimeout <= 0 {
 		cfg.PongTimeout = 30 * time.Second
+	}
+	if cfg.MaxConnsPerUser <= 0 {
+		cfg.MaxConnsPerUser = 5
+	}
+	if cfg.MaxTotalConns <= 0 {
+		cfg.MaxTotalConns = 2000
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -243,11 +251,20 @@ func (h *Hub) CloseAll(ctx context.Context, code websocket.StatusCode, reason st
 func (h *Hub) ConnectionCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	total := 0
-	for _, bucket := range h.clients {
-		total += len(bucket)
+	return h.countLocked()
+}
+
+// CanAccept reports whether a new WebSocket connection for key is within per-user and global caps.
+func (h *Hub) CanAccept(key UserKey) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.cfg.MaxTotalConns > 0 && h.countLocked() >= h.cfg.MaxTotalConns {
+		return false
 	}
-	return total
+	if h.cfg.MaxConnsPerUser > 0 && len(h.clients[key]) >= h.cfg.MaxConnsPerUser {
+		return false
+	}
+	return true
 }
 
 func (h *Hub) register(c *Client) {

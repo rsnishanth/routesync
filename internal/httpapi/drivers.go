@@ -55,6 +55,10 @@ func (h *driverHandler) createDriver(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "full_name and vehicle_plate are required")
 		return
 	}
+	if len(req.FullName) > 120 || len(req.VehiclePlate) > 32 {
+		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "full_name (max 120) or vehicle_plate (max 32) exceeds length limit")
+		return
+	}
 
 	d, err := h.store.Create(c.Request.Context(), driver.CreateParams{
 		FullName:     req.FullName,

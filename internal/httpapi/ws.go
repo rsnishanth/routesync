@@ -26,9 +26,10 @@ type WSHubServer interface {
 }
 
 type wsHandler struct {
-	logger  *slog.Logger
-	tickets WSTicketStore
-	hub     WSHubServer
+	logger         *slog.Logger
+	tickets        WSTicketStore
+	hub            WSHubServer
+	allowedOrigins []string
 }
 
 func (h *wsHandler) issueTicket(c *gin.Context) {
@@ -80,7 +81,20 @@ func (h *wsHandler) connect(c *gin.Context) {
 		return
 	}
 
-	conn, err := websocket.Accept(c.Writer, c.Request, nil)
+	userKey := ws.UserKey{Role: claims.Role, ID: claims.UserID}
+	if limiter, ok := h.hub.(interface{ CanAccept(ws.UserKey) bool }); ok && !limiter.CanAccept(userKey) {
+		c.Writer.Header().Set("Retry-After", "1")
+		writeError(c, http.StatusTooManyRequests, "TOO_MANY_CONNECTIONS", "websocket connection limit exceeded")
+		return
+	}
+
+	var acceptOpts *websocket.AcceptOptions
+	if len(h.allowedOrigins) > 0 {
+		acceptOpts = &websocket.AcceptOptions{
+			OriginPatterns: h.allowedOrigins,
+		}
+	}
+	conn, err := websocket.Accept(c.Writer, c.Request, acceptOpts)
 	if err != nil {
 		h.logger.Warn("ws accept failed",
 			"request_id", getRequestID(c),
@@ -93,5 +107,5 @@ func (h *wsHandler) connect(c *gin.Context) {
 
 	// Detach from the 2s HTTP request timeout middleware and from root ctx cancellation so
 	// graceful shutdown can explicitly send close frame 1001 via hub.CloseAll before draining.
-	h.hub.Serve(context.Background(), ws.UserKey{Role: claims.Role, ID: claims.UserID}, conn)
+	h.hub.Serve(context.Background(), userKey, conn)
 }

@@ -347,7 +347,13 @@ func (h *tripHandler) cancelTrip(c *gin.Context) {
 		return
 	}
 
-	t, err, redisErr := h.svc.CancelTrip(c.Request.Context(), tripID, riderID, strings.TrimSpace(req.Reason))
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > 256 {
+		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "cancel reason must be at most 256 bytes")
+		return
+	}
+
+	t, err, redisErr := h.svc.CancelTrip(c.Request.Context(), tripID, riderID, reason)
 	if err != nil {
 		h.writeTransitionError(c, tripID, "cancel trip", err)
 		return

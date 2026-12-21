@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -11,7 +12,10 @@ import (
 	"github.com/rsnishanth/routesync/internal/metrics"
 )
 
-const defaultRequestTimeout = 2 * time.Second
+const (
+	defaultRequestTimeout = 2 * time.Second
+	defaultMaxBodyBytes   = 128 * 1024 // 128 KB cap on HTTP request bodies
+)
 
 // RouterDeps holds explicit dependencies for constructing the Gin router.
 type RouterDeps struct {
@@ -30,6 +34,7 @@ type RouterDeps struct {
 	Metrics            *metrics.Metrics
 	LocationMaxBatch   int
 	MaxInflightMatches int
+	WSAllowedOrigins   []string
 }
 
 // NewRouter constructs the Gin HTTP router with Phase 1 health checks, Phase 2 driver routes,
@@ -39,6 +44,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery())
 	r.Use(requestIDMiddleware())
+	r.Use(maxBodyBytesMiddleware(defaultMaxBodyBytes))
 	r.Use(requestTimeoutMiddleware(defaultRequestTimeout))
 	r.Use(requestLogger(deps.Logger))
 
@@ -54,9 +60,10 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	var wsh *wsHandler
 	if deps.WSTickets != nil && deps.WSHub != nil {
 		wsh = &wsHandler{
-			logger:  deps.Logger,
-			tickets: deps.WSTickets,
-			hub:     deps.WSHub,
+			logger:         deps.Logger,
+			tickets:        deps.WSTickets,
+			hub:            deps.WSHub,
+			allowedOrigins: deps.WSAllowedOrigins,
 		}
 		r.GET("/v1/ws", wsh.connect)
 	}
@@ -129,6 +136,15 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 	}
 
 	return r
+}
+
+func maxBodyBytesMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil && limit > 0 {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
 }
 
 func requestTimeoutMiddleware(timeout time.Duration) gin.HandlerFunc {

@@ -49,10 +49,12 @@ type TokenVerifier interface {
 }
 
 // HMACSigner signs and verifies short-lived HMAC-SHA256 role tokens.
+// It optionally accepts a previous secret to allow zero-downtime key rotation.
 type HMACSigner struct {
-	secret []byte
-	ttl    time.Duration
-	now    func() time.Time
+	secret         []byte
+	previousSecret []byte
+	ttl            time.Duration
+	now            func() time.Time
 }
 
 // NewHMACSigner constructs an HMACSigner using the given secret (>= 32 bytes).
@@ -70,6 +72,22 @@ func NewHMACSigner(secret []byte, ttl time.Duration) (*HMACSigner, error) {
 		ttl:    ttl,
 		now:    time.Now,
 	}, nil
+}
+
+// WithPreviousSecret configures a secondary secret accepted during Verify for zero-downtime key rotation.
+// Sign always uses the primary secret.
+func (s *HMACSigner) WithPreviousSecret(prev []byte) (*HMACSigner, error) {
+	if len(prev) == 0 {
+		s.previousSecret = nil
+		return s, nil
+	}
+	if len(prev) < minSecretBytes {
+		return nil, ErrInvalidSecret
+	}
+	prevCopy := make([]byte, len(prev))
+	copy(prevCopy, prev)
+	s.previousSecret = prevCopy
+	return s, nil
 }
 
 // Sign creates a signed token for the given subject and role.
@@ -113,8 +131,12 @@ func (s *HMACSigner) Verify(token string) (Claims, error) {
 		return Claims{}, ErrInvalidToken
 	}
 
-	wantSig := s.computeMAC(parts[0])
-	if !hmac.Equal(gotSig, wantSig) {
+	wantSig := computeMAC(s.secret, parts[0])
+	valid := hmac.Equal(gotSig, wantSig)
+	if !valid && len(s.previousSecret) > 0 {
+		valid = hmac.Equal(gotSig, computeMAC(s.previousSecret, parts[0]))
+	}
+	if !valid {
 		return Claims{}, ErrInvalidToken
 	}
 
@@ -140,7 +162,11 @@ func (s *HMACSigner) Verify(token string) (Claims, error) {
 }
 
 func (s *HMACSigner) computeMAC(encodedPayload string) []byte {
-	mac := hmac.New(sha256.New, s.secret)
+	return computeMAC(s.secret, encodedPayload)
+}
+
+func computeMAC(secret []byte, encodedPayload string) []byte {
+	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write([]byte(encodedPayload))
 	return mac.Sum(nil)
 }

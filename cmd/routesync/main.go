@@ -50,6 +50,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("init auth signer: %w", err)
 	}
+	if cfg.AuthHMACSecretPrevious != "" {
+		if _, err := signer.WithPreviousSecret([]byte(cfg.AuthHMACSecretPrevious)); err != nil {
+			return fmt.Errorf("init previous auth secret: %w", err)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -168,6 +173,7 @@ func run() error {
 		Metrics:            m,
 		LocationMaxBatch:   cfg.LocationMaxBatch,
 		MaxInflightMatches: cfg.MaxInflightMatches,
+		WSAllowedOrigins:   cfg.WSAllowedOrigins,
 	})
 
 	apiSrv := &http.Server{

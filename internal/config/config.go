@@ -54,6 +54,7 @@ type Config struct {
 	ShutdownTimeout        time.Duration
 	LogLevel               slog.Level
 	AuthHMACSecret         string
+	AuthHMACSecretPrevious string
 	StaleDriverTTL         time.Duration
 	ReconcileInterval      time.Duration
 	LocationRateLimitRPS   int
@@ -77,6 +78,7 @@ type Config struct {
 	WSPingInterval         time.Duration
 	WSPongTimeout          time.Duration
 	WSTicketTTL            time.Duration
+	WSAllowedOrigins       []string
 	OutboxBatch            int
 	OutboxPollInterval     time.Duration
 }
@@ -131,6 +133,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	authSecret, err := parseHMACSecret(lookup, "AUTH_HMAC_SECRET", minAuthHMACSecretBytes)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	authSecretPrev, err := parseOptionalHMACSecret(lookup, "AUTH_HMAC_SECRET_PREVIOUS", minAuthHMACSecretBytes)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -250,6 +257,8 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	wsAllowedOrigins := parseCSV(lookup, "WS_ALLOWED_ORIGINS")
+
 	outboxBatch, err := parsePositiveInt(lookup, "OUTBOX_BATCH", defaultOutboxBatch)
 	if err != nil {
 		errs = append(errs, err)
@@ -279,6 +288,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		ShutdownTimeout:        shutdownTimeout,
 		LogLevel:               logLevel,
 		AuthHMACSecret:         authSecret,
+		AuthHMACSecretPrevious: authSecretPrev,
 		StaleDriverTTL:         staleDriverTTL,
 		ReconcileInterval:      reconcileInterval,
 		LocationRateLimitRPS:   rateLimitRPS,
@@ -302,6 +312,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		WSPingInterval:         wsPingInterval,
 		WSPongTimeout:          wsPongTimeout,
 		WSTicketTTL:            wsTicketTTL,
+		WSAllowedOrigins:       wsAllowedOrigins,
 		OutboxBatch:            outboxBatch,
 		OutboxPollInterval:     outboxPollInterval,
 	}, nil
@@ -425,4 +436,30 @@ func parseHMACSecret(lookup func(string) (string, bool), key string, minBytes in
 		return "", fmt.Errorf("%s must be at least %d bytes", key, minBytes)
 	}
 	return raw, nil
+}
+
+func parseOptionalHMACSecret(lookup func(string) (string, bool), key string, minBytes int) (string, error) {
+	raw, ok := lookup(key)
+	if !ok || raw == "" {
+		return "", nil
+	}
+	if len(raw) < minBytes {
+		return "", fmt.Errorf("%s must be at least %d bytes when set", key, minBytes)
+	}
+	return raw, nil
+}
+
+func parseCSV(lookup func(string) (string, bool), key string) []string {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

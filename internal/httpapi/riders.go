@@ -40,12 +40,17 @@ func (h *riderHandler) createRider(c *gin.Context) {
 	}
 
 	req.FullName = strings.TrimSpace(req.FullName)
-	req.Email = strings.TrimSpace(req.Email)
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	if req.FullName == "" || req.Email == "" {
 		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "full_name and email are required")
 		return
 	}
-	if _, err := mail.ParseAddress(req.Email); err != nil {
+	if len(req.FullName) > 120 || len(req.Email) > 254 {
+		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "full_name (max 120) or email (max 254) exceeds length limit")
+		return
+	}
+	addr, err := mail.ParseAddress(req.Email)
+	if err != nil || addr.Address != req.Email {
 		writeError(c, http.StatusBadRequest, "VALIDATION_ERROR", "email must be a valid email address")
 		return
 	}
