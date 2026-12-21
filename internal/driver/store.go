@@ -230,6 +230,44 @@ func (s *PostgresStore) ListOnTripIDs(ctx context.Context) ([]uuid.UUID, error) 
 	return ids, nil
 }
 
+// ListAvailableIDs returns the IDs of all drivers currently in AVAILABLE status.
+func (s *PostgresStore) ListAvailableIDs(ctx context.Context) ([]uuid.UUID, error) {
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		SELECT id
+		FROM drivers
+		WHERE availability_status = 'AVAILABLE'
+		ORDER BY id
+	`
+
+	rows, err := conn.Query(qctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list AVAILABLE drivers: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan AVAILABLE driver id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate AVAILABLE drivers: %w", err)
+	}
+	return ids, nil
+}
+
 // ListAvailableBatch returns up to limit AVAILABLE drivers ordered by last_seen_at ASC NULLS FIRST, id ASC.
 // When hasCursor is false it starts from the beginning; otherwise it resumes strictly after (afterLastSeen, afterID).
 func (s *PostgresStore) ListAvailableBatch(ctx context.Context, hasCursor bool, afterLastSeen *time.Time, afterID uuid.UUID, limit int) ([]AvailableDriverSummary, error) {

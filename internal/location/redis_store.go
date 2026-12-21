@@ -169,6 +169,11 @@ type OnTripLister interface {
 	ListOnTripIDs(ctx context.Context) ([]uuid.UUID, error)
 }
 
+// AvailableLister supplies AVAILABLE driver IDs from PostgreSQL for cold-start hydration and epoch rebuild.
+type AvailableLister interface {
+	ListAvailableIDs(ctx context.Context) ([]uuid.UUID, error)
+}
+
 // RedisStore manages driver location ingestion, epoch tracking, ON_TRIP guard hydration,
 // and availability synchronization against Redis.
 type RedisStore struct {
@@ -243,11 +248,17 @@ func (s *RedisStore) Initialize(ctx context.Context) error {
 		return fmt.Errorf("hydrate ON_TRIP guard set: %w", err)
 	}
 
+	availHydrated, err := s.hydrateAvailable(ctx)
+	if err != nil {
+		return fmt.Errorf("hydrate AVAILABLE guard set: %w", err)
+	}
+
 	s.setExpectedEpoch(activeEpoch)
 	s.ready.Store(true)
 	s.logger.Info("redis location store initialized",
 		"epoch", activeEpoch,
 		"on_trip_hydrated", hydrated,
+		"available_hydrated", availHydrated,
 	)
 	return nil
 }
@@ -441,7 +452,7 @@ func (s *RedisStore) rebuildEpoch(ctx context.Context, failedEpoch, reason strin
 	start := time.Now()
 
 	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
-	err := s.client.Del(rctx, GeoKey, SeenKey, LastTSKey, OnTripGuardKey).Err()
+	err := s.client.Del(rctx, GeoKey, SeenKey, LastTSKey, OnTripGuardKey, AvailableGuardKey).Err()
 	cancel()
 	if err != nil {
 		return "", fmt.Errorf("clear redis keys during epoch rebuild: %w", err)
@@ -450,6 +461,11 @@ func (s *RedisStore) rebuildEpoch(ctx context.Context, failedEpoch, reason strin
 	hydrated, err := s.hydrateOnTrip(ctx)
 	if err != nil {
 		return "", fmt.Errorf("re-hydrate ON_TRIP guard set during epoch rebuild: %w", err)
+	}
+
+	availHydrated, err := s.hydrateAvailable(ctx)
+	if err != nil {
+		return "", fmt.Errorf("re-hydrate AVAILABLE guard set during epoch rebuild: %w", err)
 	}
 
 	newEpoch := uuid.NewString()
@@ -466,31 +482,61 @@ func (s *RedisStore) rebuildEpoch(ctx context.Context, failedEpoch, reason strin
 		"reason", reason,
 		"epoch", newEpoch,
 		"on_trip_hydrated", hydrated,
+		"available_hydrated", availHydrated,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 	return newEpoch, nil
 }
 
+const hydrateChunkSize = 1000
+
 func (s *RedisStore) hydrateOnTrip(ctx context.Context) (int, error) {
+	if s.onTrip == nil {
+		return 0, nil
+	}
 	ids, err := s.onTrip.ListOnTripIDs(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if len(ids) == 0 {
-		return 0, nil
-	}
-
-	members := make([]any, len(ids))
-	for i, id := range ids {
-		members[i] = id.String()
-	}
-
-	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
-	defer cancel()
-	if err := s.client.SAdd(rctx, OnTripGuardKey, members...).Err(); err != nil {
+	if err := s.saddChunked(ctx, OnTripGuardKey, ids); err != nil {
 		return 0, err
 	}
 	return len(ids), nil
+}
+
+func (s *RedisStore) hydrateAvailable(ctx context.Context) (int, error) {
+	availLister, ok := s.onTrip.(AvailableLister)
+	if !ok || availLister == nil {
+		return 0, nil
+	}
+	ids, err := availLister.ListAvailableIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.saddChunked(ctx, AvailableGuardKey, ids); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
+}
+
+func (s *RedisStore) saddChunked(ctx context.Context, key string, ids []uuid.UUID) error {
+	for start := 0; start < len(ids); start += hydrateChunkSize {
+		end := start + hydrateChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		members := make([]any, end-start)
+		for i, id := range ids[start:end] {
+			members[i] = id.String()
+		}
+		rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+		err := s.client.SAdd(rctx, key, members...).Err()
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SyncAvailability updates Redis after PostgreSQL has already committed an availability toggle.

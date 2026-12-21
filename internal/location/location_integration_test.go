@@ -220,9 +220,9 @@ func TestLocationStoreAndReconciler_Integration(t *testing.T) {
 		t.Fatalf("expected accepted=1 dropped=0 after SCRIPT FLUSH, got %+v", res3)
 	}
 
-	// 6. DEL routesync:epoch triggers rebuild, re-hydrates ON_TRIP guard set, updates epoch, and writes batch.
-	if err := rdb.Del(ctx, location.EpochKey).Err(); err != nil {
-		t.Fatalf("del epoch key: %v", err)
+	// 6. DEL routesync:epoch and drivers:available triggers rebuild, re-hydrates ON_TRIP and AVAILABLE guard sets, updates epoch, and writes batch.
+	if err := rdb.Del(ctx, location.EpochKey, location.AvailableGuardKey).Err(); err != nil {
+		t.Fatalf("del epoch and available keys: %v", err)
 	}
 	res4, err := locStore.IngestBatch(ctx, activeAvail.ID.String(), []location.Point{
 		{Lat: 12.9760, Lng: 77.5960, TS: baseTS.Add(5 * time.Second)},
@@ -240,6 +240,10 @@ func TestLocationStoreAndReconciler_Integration(t *testing.T) {
 	isMember, err = rdb.SIsMember(ctx, location.OnTripGuardKey, onTrip.ID.String()).Result()
 	if err != nil || !isMember {
 		t.Fatalf("expected ON_TRIP driver re-hydrated after epoch rebuild (err=%v, member=%v)", err, isMember)
+	}
+	isAvailMember, err := rdb.SIsMember(ctx, location.AvailableGuardKey, activeAvail.ID.String()).Result()
+	if err != nil || !isAvailMember {
+		t.Fatalf("expected AVAILABLE driver re-hydrated after epoch rebuild (err=%v, member=%v)", err, isAvailMember)
 	}
 
 	// 7. Reconciler marks stale AVAILABLE driver OFFLINE, syncs active driver's last_seen_at,
