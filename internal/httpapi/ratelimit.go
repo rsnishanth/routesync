@@ -2,28 +2,38 @@ package httpapi
 
 import (
 	"context"
+	"hash/fnv"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
-// DriverRateLimiter enforces an in-memory per-driver token bucket.
+const rateLimiterShards = 32
+
+type rateLimiterShard struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+}
+
+// DriverRateLimiter enforces an in-memory per-driver token bucket sharded to reduce lock contention.
 type DriverRateLimiter struct {
-	mu       sync.Mutex
 	rps      float64
 	burst    float64
 	now      func() time.Time
-	buckets  map[string]*tokenBucket
-	onReject func()
+	shards   [rateLimiterShards]rateLimiterShard
+	onReject atomic.Pointer[func()]
 }
 
 // SetOnReject sets an optional callback invoked whenever a request is rejected with 429.
 func (l *DriverRateLimiter) SetOnReject(fn func()) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.onReject = fn
+	if fn == nil {
+		l.onReject.Store(nil)
+		return
+	}
+	l.onReject.Store(&fn)
 }
 
 type tokenBucket struct {
@@ -31,7 +41,7 @@ type tokenBucket struct {
 	lastRefill time.Time
 }
 
-// NewDriverRateLimiter constructs a token-bucket limiter allowing rps sustained requests with burst capacity.
+// NewDriverRateLimiter constructs a sharded token-bucket limiter allowing rps sustained requests with burst capacity.
 func NewDriverRateLimiter(rps, burst int) *DriverRateLimiter {
 	if rps < 1 {
 		rps = 2
@@ -39,24 +49,34 @@ func NewDriverRateLimiter(rps, burst int) *DriverRateLimiter {
 	if burst < 1 {
 		burst = 5
 	}
-	return &DriverRateLimiter{
-		rps:     float64(rps),
-		burst:   float64(burst),
-		now:     time.Now,
-		buckets: make(map[string]*tokenBucket),
+	l := &DriverRateLimiter{
+		rps:   float64(rps),
+		burst: float64(burst),
+		now:   time.Now,
 	}
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]*tokenBucket)
+	}
+	return l
+}
+
+func (l *DriverRateLimiter) shardFor(key string) *rateLimiterShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &l.shards[h.Sum32()%rateLimiterShards]
 }
 
 // Allow consumes one token for key if available.
 func (l *DriverRateLimiter) Allow(key string) bool {
 	now := l.now()
+	sh := l.shardFor(key)
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	b, ok := l.buckets[key]
+	b, ok := sh.buckets[key]
 	if !ok {
-		l.buckets[key] = &tokenBucket{
+		sh.buckets[key] = &tokenBucket{
 			tokens:     l.burst - 1,
 			lastRefill: now,
 		}
@@ -84,11 +104,8 @@ func (l *DriverRateLimiter) Middleware(keyFn func(*gin.Context) string) gin.Hand
 	return func(c *gin.Context) {
 		key := keyFn(c)
 		if key == "" || !l.Allow(key) {
-			l.mu.Lock()
-			cb := l.onReject
-			l.mu.Unlock()
-			if cb != nil {
-				cb()
+			if cb := l.onReject.Load(); cb != nil && *cb != nil {
+				(*cb)()
 			}
 			c.Writer.Header().Set("Retry-After", "1")
 			writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "too many requests; slow down and retry")
@@ -124,22 +141,29 @@ func (l *DriverRateLimiter) StartEviction(ctx context.Context, interval, maxIdle
 func (l *DriverRateLimiter) EvictIdle(maxIdle time.Duration) int {
 	cutoff := l.now().Add(-maxIdle)
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	removed := 0
-	for k, b := range l.buckets {
-		if b.lastRefill.Before(cutoff) {
-			delete(l.buckets, k)
-			removed++
+	for i := range l.shards {
+		sh := &l.shards[i]
+		sh.mu.Lock()
+		for k, b := range sh.buckets {
+			if b.lastRefill.Before(cutoff) {
+				delete(sh.buckets, k)
+				removed++
+			}
 		}
+		sh.mu.Unlock()
 	}
 	return removed
 }
 
 // Len returns the current number of tracked limiter buckets.
 func (l *DriverRateLimiter) Len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.buckets)
+	total := 0
+	for i := range l.shards {
+		sh := &l.shards[i]
+		sh.mu.Lock()
+		total += len(sh.buckets)
+		sh.mu.Unlock()
+	}
+	return total
 }

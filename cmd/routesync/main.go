@@ -56,6 +56,8 @@ func run() error {
 
 	pgPool, err := postgres.New(ctx, postgres.Config{
 		DSN:            cfg.PostgresDSN,
+		MaxConns:       int32(cfg.DBMaxConns),
+		MinConns:       int32(cfg.DBMinConns),
 		ConnectTimeout: cfg.DBConnectTimeout,
 	})
 	if err != nil {

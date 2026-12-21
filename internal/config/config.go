@@ -26,6 +26,8 @@ const (
 	defaultDBQueryTimeout         = 500 * time.Millisecond
 	defaultDBConnectTimeout       = 5 * time.Second
 	defaultPoolAcquireTimeout     = 150 * time.Millisecond
+	defaultDBMaxConns             = 20
+	defaultDBMinConns             = 0
 	defaultMatchRadiusKM          = 5.0
 	defaultMatchRadiusExpandedKM  = 10.0
 	defaultMatchCandidateCount    = 25
@@ -61,6 +63,8 @@ type Config struct {
 	DBQueryTimeout         time.Duration
 	DBConnectTimeout       time.Duration
 	PoolAcquireTimeout     time.Duration
+	DBMaxConns             int
+	DBMinConns             int
 	MatchRadiusKM          float64
 	MatchRadiusExpandedKM  float64
 	MatchCandidateCount    int
@@ -176,6 +180,16 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	}
 
+	dbMaxConns, err := parsePositiveInt(lookup, "DB_MAX_CONNS", defaultDBMaxConns)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	dbMinConns, err := parseNonNegativeInt(lookup, "DB_MIN_CONNS", defaultDBMinConns)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	matchRadiusKM, err := parsePositiveFloat(lookup, "MATCH_RADIUS_KM", defaultMatchRadiusKM)
 	if err != nil {
 		errs = append(errs, err)
@@ -249,6 +263,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if matchRadiusKM > 0 && matchRadiusExpandedKM > 0 && matchRadiusExpandedKM < matchRadiusKM {
 		errs = append(errs, fmt.Errorf("MATCH_RADIUS_EXPANDED_KM (%v) must be >= MATCH_RADIUS_KM (%v)", matchRadiusExpandedKM, matchRadiusKM))
 	}
+	if dbMaxConns > 0 && dbMinConns > dbMaxConns {
+		errs = append(errs, fmt.Errorf("DB_MIN_CONNS (%d) must be <= DB_MAX_CONNS (%d)", dbMinConns, dbMaxConns))
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -271,6 +288,8 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		DBQueryTimeout:         dbQueryTimeout,
 		DBConnectTimeout:       dbConnectTimeout,
 		PoolAcquireTimeout:     poolAcquireTimeout,
+		DBMaxConns:             dbMaxConns,
+		DBMinConns:             dbMinConns,
 		MatchRadiusKM:          matchRadiusKM,
 		MatchRadiusExpandedKM:  matchRadiusExpandedKM,
 		MatchCandidateCount:    matchCandidateCount,
@@ -308,6 +327,18 @@ func parsePositiveInt(lookup func(string) (string, bool), key string, fallback i
 	val, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || val < 1 {
 		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return val, nil
+}
+
+func parseNonNegativeInt(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	raw, ok := lookup(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	val, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", key, raw)
 	}
 	return val, nil
 }
