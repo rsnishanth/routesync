@@ -1025,6 +1025,49 @@ func (s *PostgresStore) ListExpiredOfferIDs(ctx context.Context, limit int) ([]u
 	return ids, rows.Err()
 }
 
+// ListStaleRequestedTrips returns REQUESTED trips whose updated_at is older than staleAfter.
+// These can occur if a process crashes or Redis fails between DeclineOffer/ExpireOffer and rematchTrip.
+func (s *PostgresStore) ListStaleRequestedTrips(ctx context.Context, staleAfter time.Duration, limit int) ([]Trip, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if staleAfter <= 0 {
+		staleAfter = 10 * time.Second
+	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		SELECT ` + tripColumns + `
+		FROM trips
+		WHERE status = 'REQUESTED'
+		  AND updated_at <= NOW() - ($1::bigint * INTERVAL '1 millisecond')
+		ORDER BY updated_at ASC
+		LIMIT $2
+	`
+	rows, err := conn.Query(qctx, query, staleAfter.Milliseconds(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list stale requested trips: %w", err)
+	}
+	defer rows.Close()
+
+	var trips []Trip
+	for rows.Next() {
+		t, err := scanTrip(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan stale requested trip: %w", err)
+		}
+		trips = append(trips, t)
+	}
+	return trips, rows.Err()
+}
+
 // ExpireOffer atomically transitions an expired MATCHED trip back to REQUESTED (enforcing
 // offer_expires_at <= NOW() in SQL WHERE), marks the unresponsive driver OFFLINE, appends
 // the driver to excluded_driver_ids, and records trip_events.

@@ -18,6 +18,7 @@ import (
 const (
 	defaultReaperBatchSize   = 100
 	defaultReaperTickTimeout = 5 * time.Second
+	defaultStaleRequestedAge = 10 * time.Second
 	defaultCleanupBatchSize  = 1000
 	defaultCleanupInterval   = 1 * time.Hour
 )
@@ -38,6 +39,7 @@ type Store interface {
 	CompleteTrip(ctx context.Context, tripID, driverID uuid.UUID) (TransitionResult, error)
 	CancelTrip(ctx context.Context, tripID, riderID uuid.UUID, reason string) (TransitionResult, error)
 	ListExpiredOfferIDs(ctx context.Context, limit int) ([]uuid.UUID, error)
+	ListStaleRequestedTrips(ctx context.Context, staleAfter time.Duration, limit int) ([]Trip, error)
 	ExpireOffer(ctx context.Context, tripID uuid.UUID) (TransitionResult, bool, error)
 	CleanupExpiredIdempotencyKeys(ctx context.Context, limit int) (int64, error)
 }
@@ -424,7 +426,34 @@ func (s *Service) ReapExpiredOffers(ctx context.Context) (int, error) {
 			s.logger.Warn("failed to sync rematched driver in redis after timeout", "trip_id", updated.ID.String(), "error", rematchRedisErr)
 		}
 	}
-	if s.metrics != nil {
+	staleTrips, staleErr := s.store.ListStaleRequestedTrips(ctx, defaultStaleRequestedAge, defaultReaperBatchSize)
+	if staleErr != nil {
+		s.logger.Warn("list stale requested trips failed", "error", staleErr)
+	} else {
+		for _, t := range staleTrips {
+			updated, rematchErr, rematchRedisErr := s.rematchTrip(ctx, t)
+			if rematchErr != nil {
+				// If a trip has been stuck in REQUESTED longer than 2x OfferTTL (e.g. prolonged Redis outage),
+				// fail it cleanly to NO_DRIVER_FOUND so the rider is not permanently blocked.
+				if time.Since(t.UpdatedAt) > 2*s.cfg.OfferTTL {
+					if _, ok, markErr := s.store.MarkRematchNoDriverFound(ctx, t.ID, "rematch_timeout"); markErr != nil {
+						s.logger.Warn("mark stale requested trip NO_DRIVER_FOUND failed", "trip_id", t.ID.String(), "error", markErr)
+					} else if ok {
+						reaped++
+					}
+				} else {
+					s.logger.Warn("rematch stale requested trip failed", "trip_id", t.ID.String(), "error", rematchErr)
+				}
+				continue
+			}
+			reaped++
+			if rematchRedisErr != nil {
+				s.logger.Warn("failed to sync rematched driver in redis for stale requested trip", "trip_id", updated.ID.String(), "error", rematchRedisErr)
+			}
+		}
+	}
+
+	if reaped > 0 && s.metrics != nil {
 		if counter, ok := s.store.(interface {
 			CountPendingOffers(context.Context) (int, error)
 		}); ok {
