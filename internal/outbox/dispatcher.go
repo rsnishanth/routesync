@@ -28,6 +28,7 @@ type EventRow struct {
 	TripID          uuid.UUID
 	TripVersion     int32
 	ToStatus        string
+	Reason          *string
 	CreatedAt       time.Time
 	Payload         json.RawMessage
 	RiderID         uuid.UUID
@@ -80,6 +81,11 @@ type HubSender interface {
 type Store interface {
 	ListUndispatched(ctx context.Context, limit int) ([]EventRow, error)
 	MarkDispatched(ctx context.Context, eventID int64) (bool, error)
+}
+
+// BatchMarker is an optional Store extension that marks multiple outbox events in one SQL round-trip.
+type BatchMarker interface {
+	MarkDispatchedBatch(ctx context.Context, eventIDs []int64) (int64, error)
 }
 
 // PostgresStore reads and marks trip_events in PostgreSQL with parameterized SQL and bounded timeouts.
@@ -149,7 +155,7 @@ func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]Even
 	defer cancel()
 
 	const query = `
-		SELECT e.id, e.trip_id, e.trip_version, e.to_status, e.created_at, e.payload,
+		SELECT e.id, e.trip_id, e.trip_version, e.to_status, e.reason, e.created_at, e.payload,
 		       t.rider_id, t.driver_id, t.pickup_lat, t.pickup_lon, t.dropoff_lat, t.dropoff_lon,
 		       t.pickup_distance_m, t.offer_expires_at, t.cancel_reason
 		FROM trip_events e
@@ -172,6 +178,7 @@ func (s *PostgresStore) ListUndispatched(ctx context.Context, limit int) ([]Even
 			&r.TripID,
 			&r.TripVersion,
 			&r.ToStatus,
+			&r.Reason,
 			&r.CreatedAt,
 			&r.Payload,
 			&r.RiderID,
@@ -218,6 +225,33 @@ func (s *PostgresStore) MarkDispatched(ctx context.Context, eventID int64) (bool
 	return tag.RowsAffected() > 0, nil
 }
 
+// MarkDispatchedBatch marks all given undispatched event IDs as dispatched in a single SQL statement.
+func (s *PostgresStore) MarkDispatchedBatch(ctx context.Context, eventIDs []int64) (int64, error) {
+	if len(eventIDs) == 0 {
+		return 0, nil
+	}
+	conn, err := s.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
+
+	qctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	const query = `
+		UPDATE trip_events
+		SET dispatched_at = NOW()
+		WHERE id = ANY($1::bigint[])
+		  AND dispatched_at IS NULL
+	`
+	tag, err := conn.Exec(qctx, query, eventIDs)
+	if err != nil {
+		return 0, fmt.Errorf("mark trip_events batch dispatched: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // Dispatcher polls undispatched trip_events and pushes role-scoped frames to the Hub.
 type Dispatcher struct {
 	store        Store
@@ -253,28 +287,38 @@ func NewDispatcher(store Store, hub HubSender, logger *slog.Logger, batchSize in
 	}
 }
 
-// Run polls every pollInterval until ctx is cancelled.
+// Run polls every pollInterval until ctx is cancelled, draining full batches continuously.
 func (d *Dispatcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(d.pollInterval)
 	defer ticker.Stop()
+
+	const maxConsecutiveBatches = 20
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			tickCtx, cancel := context.WithTimeout(ctx, defaultTickTimeout)
-			marked, err := d.DispatchOnce(tickCtx)
-			cancel()
-			if err != nil {
+			for i := 0; i < maxConsecutiveBatches; i++ {
 				if ctx.Err() != nil {
 					return
 				}
-				d.logger.Warn("outbox dispatch tick failed", "error", err)
-				continue
-			}
-			if marked > 0 {
-				d.logger.Debug("outbox dispatch tick completed", "marked", marked)
+				tickCtx, cancel := context.WithTimeout(ctx, defaultTickTimeout)
+				marked, err := d.DispatchOnce(tickCtx)
+				cancel()
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					d.logger.Warn("outbox dispatch tick failed", "error", err)
+					break
+				}
+				if marked > 0 {
+					d.logger.Debug("outbox dispatch tick completed", "marked", marked)
+				}
+				if marked < d.batchSize {
+					break
+				}
 			}
 		}
 	}
@@ -289,7 +333,9 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	if d.metrics != nil {
-		if counter, ok := d.store.(interface {
+		if len(events) < d.batchSize {
+			d.metrics.SetOutboxPending(len(events))
+		} else if counter, ok := d.store.(interface {
 			CountUndispatched(context.Context) (int, error)
 		}); ok {
 			if pending, cerr := counter.CountUndispatched(ctx); cerr == nil {
@@ -300,11 +346,19 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 		}
 	}
 
-	marked := 0
-	for _, ev := range events {
-		driverID := ResolveDriverRecipient(ev)
+	type pendingMark struct {
+		id        int64
+		tripID    uuid.UUID
+		createdAt time.Time
+		hadLive   bool
+	}
+	toMark := make([]pendingMark, 0, len(events))
 
-		riderPayload, err := json.Marshal(buildRiderEvent(ev, driverID))
+	for _, ev := range events {
+		snap := parseEventPayload(ev.Payload)
+		driverID := resolveDriverRecipientFromPayload(ev, snap)
+
+		riderPayload, err := json.Marshal(buildRiderEvent(ev, snap, driverID))
 		if err != nil {
 			d.metrics.IncOutboxDispatch("error")
 			d.logger.Error("marshal rider trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
@@ -315,7 +369,7 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 
 		driverLive, driverOK := false, true
 		if driverID != nil {
-			driverPayload, err := json.Marshal(buildDriverEvent(ev))
+			driverPayload, err := json.Marshal(buildDriverEvent(ev, snap))
 			if err != nil {
 				d.metrics.IncOutboxDispatch("error")
 				d.logger.Error("marshal driver trip.event failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
@@ -332,17 +386,51 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 			continue
 		}
 
-		ok, err := d.store.MarkDispatched(ctx, ev.ID)
+		toMark = append(toMark, pendingMark{
+			id:        ev.ID,
+			tripID:    ev.TripID,
+			createdAt: ev.CreatedAt,
+			hadLive:   riderLive || driverLive,
+		})
+	}
+
+	if len(toMark) == 0 {
+		return 0, nil
+	}
+
+	if bm, ok := d.store.(BatchMarker); ok {
+		ids := make([]int64, len(toMark))
+		for i, pm := range toMark {
+			ids[i] = pm.id
+		}
+		affected, err := bm.MarkDispatchedBatch(ctx, ids)
 		if err != nil {
 			d.metrics.IncOutboxDispatch("error")
-			d.logger.Warn("mark trip_event dispatched failed", "event_id", ev.ID, "trip_id", ev.TripID.String(), "error", err)
+			d.logger.Warn("mark trip_events batch dispatched failed", "count", len(ids), "error", err)
+			return 0, err
+		}
+		for _, pm := range toMark {
+			d.metrics.IncOutboxDispatch("dispatched")
+			if pm.hadLive {
+				d.metrics.ObserveWSDispatchLag(time.Since(pm.createdAt))
+			}
+		}
+		return int(affected), nil
+	}
+
+	marked := 0
+	for _, pm := range toMark {
+		ok, err := d.store.MarkDispatched(ctx, pm.id)
+		if err != nil {
+			d.metrics.IncOutboxDispatch("error")
+			d.logger.Warn("mark trip_event dispatched failed", "event_id", pm.id, "trip_id", pm.tripID.String(), "error", err)
 			continue
 		}
 		if ok {
 			marked++
 			d.metrics.IncOutboxDispatch("dispatched")
-			if riderLive || driverLive {
-				d.metrics.ObserveWSDispatchLag(time.Since(ev.CreatedAt))
+			if pm.hadLive {
+				d.metrics.ObserveWSDispatchLag(time.Since(pm.createdAt))
 			}
 		}
 	}
@@ -350,20 +438,31 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 	return marked, nil
 }
 
+type eventPayloadSnapshot struct {
+	DriverID         *string    `json:"driver_id"`
+	DeclinedDriverID *string    `json:"declined_driver_id"`
+	TimedOutDriverID *string    `json:"timed_out_driver_id"`
+	ReleasedDriverID *string    `json:"released_driver_id"`
+	PickupDistanceM  *int       `json:"pickup_distance_m"`
+	OfferExpiresAt   *time.Time `json:"offer_expires_at"`
+}
+
+func parseEventPayload(raw json.RawMessage) eventPayloadSnapshot {
+	var p eventPayloadSnapshot
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &p)
+	}
+	return p
+}
+
 // ResolveDriverRecipient returns the driver UUID that should receive ev.
 // For decline, timeout, and cancel events where trips.driver_id may be cleared (or reassigned),
 // it falls back to payload.declined_driver_id, payload.timed_out_driver_id, or payload.released_driver_id.
 func ResolveDriverRecipient(ev EventRow) *uuid.UUID {
-	var p struct {
-		DriverID         *string `json:"driver_id"`
-		DeclinedDriverID *string `json:"declined_driver_id"`
-		TimedOutDriverID *string `json:"timed_out_driver_id"`
-		ReleasedDriverID *string `json:"released_driver_id"`
-	}
-	if len(ev.Payload) > 0 {
-		_ = json.Unmarshal(ev.Payload, &p)
-	}
+	return resolveDriverRecipientFromPayload(ev, parseEventPayload(ev.Payload))
+}
 
+func resolveDriverRecipientFromPayload(ev EventRow, p eventPayloadSnapshot) *uuid.UUID {
 	for _, candidate := range []*string{p.DeclinedDriverID, p.TimedOutDriverID, p.ReleasedDriverID} {
 		if id := parseUUIDPtr(candidate); id != nil {
 			return id
@@ -386,7 +485,11 @@ func parseUUIDPtr(s *string) *uuid.UUID {
 	return &id
 }
 
-func buildRiderEvent(ev EventRow, driverID *uuid.UUID) RiderEvent {
+func buildRiderEvent(ev EventRow, snap eventPayloadSnapshot, driverID *uuid.UUID) RiderEvent {
+	dist := ev.PickupDistanceM
+	if snap.PickupDistanceM != nil {
+		dist = snap.PickupDistanceM
+	}
 	out := RiderEvent{
 		Type:            "trip.event",
 		TripID:          ev.TripID,
@@ -394,18 +497,31 @@ func buildRiderEvent(ev EventRow, driverID *uuid.UUID) RiderEvent {
 		Status:          ev.ToStatus,
 		OccurredAt:      ev.CreatedAt.UTC(),
 		DriverID:        driverID,
-		PickupDistanceM: ev.PickupDistanceM,
+		PickupDistanceM: dist,
 	}
 	if ev.ToStatus == "MATCHED" {
-		out.OfferExpiresAt = ev.OfferExpiresAt
+		if snap.OfferExpiresAt != nil {
+			t := snap.OfferExpiresAt.UTC()
+			out.OfferExpiresAt = &t
+		} else {
+			out.OfferExpiresAt = ev.OfferExpiresAt
+		}
 	}
 	if ev.ToStatus == "CANCELLED" {
-		out.CancelReason = ev.CancelReason
+		if ev.Reason != nil {
+			out.CancelReason = ev.Reason
+		} else {
+			out.CancelReason = ev.CancelReason
+		}
 	}
 	return out
 }
 
-func buildDriverEvent(ev EventRow) DriverEvent {
+func buildDriverEvent(ev EventRow, snap eventPayloadSnapshot) DriverEvent {
+	dist := ev.PickupDistanceM
+	if snap.PickupDistanceM != nil {
+		dist = snap.PickupDistanceM
+	}
 	out := DriverEvent{
 		Type:            "trip.event",
 		TripID:          ev.TripID,
@@ -416,10 +532,15 @@ func buildDriverEvent(ev EventRow) DriverEvent {
 		PickupLng:       ev.PickupLng,
 		DropoffLat:      ev.DropoffLat,
 		DropoffLng:      ev.DropoffLng,
-		PickupDistanceM: ev.PickupDistanceM,
+		PickupDistanceM: dist,
 	}
 	if ev.ToStatus == "MATCHED" {
-		out.OfferExpiresAt = ev.OfferExpiresAt
+		if snap.OfferExpiresAt != nil {
+			t := snap.OfferExpiresAt.UTC()
+			out.OfferExpiresAt = &t
+		} else {
+			out.OfferExpiresAt = ev.OfferExpiresAt
+		}
 	}
 	return out
 }

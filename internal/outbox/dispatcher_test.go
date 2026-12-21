@@ -204,3 +204,80 @@ func TestDispatcher_RoleScopedFieldsAndOptionC(t *testing.T) {
 		}
 	})
 }
+
+type fakeBatchOutboxStore struct {
+	events      []outbox.EventRow
+	batchCalls  int
+	markedBatch []int64
+}
+
+func (f *fakeBatchOutboxStore) ListUndispatched(context.Context, int) ([]outbox.EventRow, error) {
+	return f.events, nil
+}
+func (f *fakeBatchOutboxStore) MarkDispatched(context.Context, int64) (bool, error) {
+	return true, nil
+}
+func (f *fakeBatchOutboxStore) MarkDispatchedBatch(_ context.Context, ids []int64) (int64, error) {
+	f.batchCalls++
+	f.markedBatch = append(f.markedBatch, ids...)
+	return int64(len(ids)), nil
+}
+
+func TestDispatcher_EventTimeSnapshotAndBatchMark(t *testing.T) {
+	riderID := uuid.New()
+	firstDriver := uuid.New()
+	secondDriver := uuid.New()
+	tripID := uuid.New()
+	liveDist := 999
+	snapExp := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+
+	ev1 := outbox.EventRow{
+		ID:              10,
+		TripID:          tripID,
+		TripVersion:     1,
+		ToStatus:        "MATCHED",
+		CreatedAt:       time.Now().UTC(),
+		RiderID:         riderID,
+		TripDriverID:    &secondDriver, // live trips row already moved on
+		PickupDistanceM: &liveDist,
+		OfferExpiresAt:  nil, // live trips row already cleared after ACCEPT
+		Payload:         json.RawMessage(`{"driver_id":"` + firstDriver.String() + `","pickup_distance_m":320,"offer_expires_at":"2026-12-21T15:00:00Z"}`),
+	}
+	ev2 := outbox.EventRow{
+		ID:           11,
+		TripID:       tripID,
+		TripVersion:  2,
+		ToStatus:     "ACCEPTED",
+		CreatedAt:    time.Now().UTC(),
+		RiderID:      riderID,
+		TripDriverID: &secondDriver,
+	}
+
+	store := &fakeBatchOutboxStore{events: []outbox.EventRow{ev1, ev2}}
+	hub := &fakeHubSender{
+		results: map[ws.UserKey][2]bool{
+			{Role: auth.RoleRider, ID: riderID}:      {true, true},
+			{Role: auth.RoleDriver, ID: firstDriver}: {true, true},
+		},
+	}
+
+	d := outbox.NewDispatcher(store, hub, nil, 100, 200*time.Millisecond)
+	marked, err := d.DispatchOnce(context.Background())
+	if err != nil || marked != 2 {
+		t.Fatalf("expected marked=2 err=nil, got marked=%d err=%v", marked, err)
+	}
+	if store.batchCalls != 1 || len(store.markedBatch) != 2 {
+		t.Fatalf("expected 1 batch mark call for 2 IDs, got calls=%d ids=%v", store.batchCalls, store.markedBatch)
+	}
+
+	var dm outbox.DriverEvent
+	if err := json.Unmarshal(hub.sent[ws.UserKey{Role: auth.RoleDriver, ID: firstDriver}], &dm); err != nil {
+		t.Fatalf("unmarshal driver event: %v", err)
+	}
+	if dm.PickupDistanceM == nil || *dm.PickupDistanceM != 320 {
+		t.Fatalf("expected snapshot pickup_distance_m=320, got %v", dm.PickupDistanceM)
+	}
+	if dm.OfferExpiresAt == nil || !dm.OfferExpiresAt.Equal(snapExp) {
+		t.Fatalf("expected snapshot offer_expires_at=%v, got %v", snapExp, dm.OfferExpiresAt)
+	}
+}
