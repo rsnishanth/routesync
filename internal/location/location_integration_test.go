@@ -295,4 +295,8 @@ func TestLocationStoreAndReconciler_Integration(t *testing.T) {
 	if positions[1] != nil {
 		t.Fatalf("expected staleAvail absent from %s", location.GeoKey)
 	}
+	staleInAvail, err := rdb.SIsMember(ctx, location.AvailableGuardKey, staleAvail.ID.String()).Result()
+	if err != nil || staleInAvail {
+		t.Fatalf("expected staleAvail absent from %s (err=%v, member=%v)", location.AvailableGuardKey, err, staleInAvail)
+	}
 }

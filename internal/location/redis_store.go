@@ -673,7 +673,7 @@ func (s *RedisStore) CheckGeoAndSeen(ctx context.Context, ids []uuid.UUID) ([]bo
 	return inGeo, seenTimes, nil
 }
 
-// RemoveSeen deletes driver IDs from drivers:seen (used when reconciling stale drivers offline).
+// RemoveSeen deletes driver IDs from drivers:seen.
 func (s *RedisStore) RemoveSeen(ctx context.Context, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
@@ -686,6 +686,29 @@ func (s *RedisStore) RemoveSeen(ctx context.Context, ids []uuid.UUID) error {
 	defer cancel()
 	if err := s.client.ZRem(rctx, SeenKey, members...).Err(); err != nil {
 		return fmt.Errorf("zrem %s: %w", SeenKey, err)
+	}
+	return nil
+}
+
+// RemoveOfflineDrivers removes reconciled offline drivers from drivers:geo, drivers:seen,
+// and drivers:available so subsequent pings cannot re-add OFFLINE drivers to drivers:geo.
+func (s *RedisStore) RemoveOfflineDrivers(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	members := make([]any, len(ids))
+	for i, id := range ids {
+		members[i] = id.String()
+	}
+	rctx, cancel := context.WithTimeout(ctx, s.opTimeout)
+	defer cancel()
+
+	pipe := s.client.Pipeline()
+	pipe.ZRem(rctx, GeoKey, members...)
+	pipe.ZRem(rctx, SeenKey, members...)
+	pipe.SRem(rctx, AvailableGuardKey, members...)
+	if _, err := pipe.Exec(rctx); err != nil {
+		return fmt.Errorf("remove offline drivers from redis: %w", err)
 	}
 	return nil
 }

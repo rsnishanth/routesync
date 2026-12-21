@@ -27,7 +27,7 @@ type ReconcilerPGStore interface {
 type ReconcilerRedisStore interface {
 	EvictExpired(ctx context.Context, cutoff time.Time, batchSize int64) (int, error)
 	CheckGeoAndSeen(ctx context.Context, ids []uuid.UUID) ([]bool, []*time.Time, error)
-	RemoveSeen(ctx context.Context, ids []uuid.UUID) error
+	RemoveOfflineDrivers(ctx context.Context, ids []uuid.UUID) error
 }
 
 // ReconcileStats reports the outcome of one reconciliation pass.
@@ -197,8 +197,8 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) (ReconcileStats, error) 
 			if skipped := int64(len(staleIDs)) - affected; skipped > 0 {
 				r.metrics.AddStaleReconciled("skipped", skipped)
 			}
-			if err := r.redis.RemoveSeen(ctx, staleIDs); err != nil {
-				r.logger.Warn("failed to remove reconciled drivers from drivers:seen", "error", err)
+			if err := r.redis.RemoveOfflineDrivers(ctx, staleIDs); err != nil {
+				r.logger.Warn("failed to remove reconciled offline drivers from redis", "error", err)
 			}
 		}
 
