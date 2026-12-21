@@ -145,6 +145,9 @@ return out
 // ErrEpochRebuilding indicates a Redis epoch rebuild failed during candidate discovery.
 var ErrEpochRebuilding = errors.New("redis epoch rebuild failed")
 
+// ErrRedisUnavailable indicates a backing Redis operation failed or timed out.
+var ErrRedisUnavailable = errors.New("redis unavailable")
+
 // Candidate represents a fresh, available driver returned by Redis GEOSEARCH.
 type Candidate struct {
 	DriverID  uuid.UUID
@@ -418,7 +421,7 @@ func (s *RedisStore) evalBySHAWithFallback(ctx context.Context, keys []string, a
 			return res, nil
 		}
 		if !isNoScriptErr(err) {
-			return nil, fmt.Errorf("evalsha location script: %w", err)
+			return nil, fmt.Errorf("%w: evalsha location script: %v", ErrRedisUnavailable, err)
 		}
 	}
 
@@ -426,7 +429,7 @@ func (s *RedisStore) evalBySHAWithFallback(ctx context.Context, keys []string, a
 	res, err := s.client.Eval(rctx, locationIngestLua, keys, args...).Result()
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("eval location script: %w", err)
+		return nil, fmt.Errorf("%w: eval location script: %v", ErrRedisUnavailable, err)
 	}
 
 	// Best-effort refresh of cached SHA after NOSCRIPT fallback.
@@ -567,7 +570,7 @@ func (s *RedisStore) SyncAvailability(ctx context.Context, driverID uuid.UUID, s
 	}
 
 	if _, err := pipe.Exec(rctx); err != nil {
-		return fmt.Errorf("sync availability to redis: %w", err)
+		return fmt.Errorf("%w: sync availability: %v", ErrRedisUnavailable, err)
 	}
 	return nil
 }
@@ -814,7 +817,7 @@ func (s *RedisStore) evalMatchBySHAWithFallback(ctx context.Context, keys []stri
 			return res, nil
 		}
 		if !isNoScriptErr(err) {
-			return nil, fmt.Errorf("evalsha match script: %w", err)
+			return nil, fmt.Errorf("%w: evalsha match script: %v", ErrRedisUnavailable, err)
 		}
 	}
 
@@ -822,7 +825,7 @@ func (s *RedisStore) evalMatchBySHAWithFallback(ctx context.Context, keys []stri
 	res, err := s.client.Eval(rctx, matchCandidatesLua, keys, args...).Result()
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("eval match script: %w", err)
+		return nil, fmt.Errorf("%w: eval match script: %v", ErrRedisUnavailable, err)
 	}
 
 	if loadErr := s.loadScript(ctx); loadErr != nil {
@@ -843,7 +846,7 @@ func (s *RedisStore) MarkDriverClaimed(ctx context.Context, driverID uuid.UUID) 
 	pipe.SRem(rctx, AvailableGuardKey, id)
 	pipe.ZRem(rctx, GeoKey, id)
 	if _, err := pipe.Exec(rctx); err != nil {
-		return fmt.Errorf("mark driver claimed in redis: %w", err)
+		return fmt.Errorf("%w: mark driver claimed: %v", ErrRedisUnavailable, err)
 	}
 	return nil
 }
@@ -859,7 +862,7 @@ func (s *RedisStore) MarkDriverReleasedAvailable(ctx context.Context, driverID u
 	pipe.SRem(rctx, OnTripGuardKey, id)
 	pipe.SAdd(rctx, AvailableGuardKey, id)
 	if _, err := pipe.Exec(rctx); err != nil {
-		return fmt.Errorf("mark driver released available in redis: %w", err)
+		return fmt.Errorf("%w: mark driver released available: %v", ErrRedisUnavailable, err)
 	}
 	return nil
 }
@@ -877,7 +880,7 @@ func (s *RedisStore) MarkDriverTimedOutOffline(ctx context.Context, driverID uui
 	pipe.ZRem(rctx, GeoKey, id)
 	pipe.ZRem(rctx, SeenKey, id)
 	if _, err := pipe.Exec(rctx); err != nil {
-		return fmt.Errorf("mark driver timed out offline in redis: %w", err)
+		return fmt.Errorf("%w: mark driver timed out offline: %v", ErrRedisUnavailable, err)
 	}
 	return nil
 }

@@ -151,15 +151,14 @@ func (h *tripHandler) createTrip(c *gin.Context) {
 			h.metrics.IncClaimFailure("pool_timeout")
 			h.metrics.ObserveMatch("error", time.Since(start))
 			writePoolTimeoutError(c)
+		case errors.Is(err, location.ErrRedisUnavailable):
+			h.logger.Error("create trip redis failed", "request_id", getRequestID(c), "rider_id", riderID.String(), "error", err)
+			h.metrics.IncClaimFailure("redis_error")
+			h.metrics.ObserveMatch("error", time.Since(start))
+			c.Writer.Header().Set("Retry-After", "1")
+			writeError(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE", "spatial index temporarily unavailable")
 		default:
 			h.logger.Error("create trip failed", "request_id", getRequestID(c), "rider_id", riderID.String(), "error", err)
-			if strings.Contains(err.Error(), "redis") || strings.Contains(err.Error(), "eval") {
-				h.metrics.IncClaimFailure("redis_error")
-				h.metrics.ObserveMatch("error", time.Since(start))
-				c.Writer.Header().Set("Retry-After", "1")
-				writeError(c, http.StatusServiceUnavailable, "REDIS_UNAVAILABLE", "spatial index temporarily unavailable")
-				return
-			}
 			h.metrics.IncClaimFailure("error")
 			h.metrics.ObserveMatch("error", time.Since(start))
 			writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to create trip")

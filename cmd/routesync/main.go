@@ -218,6 +218,12 @@ func run() error {
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("metrics server shutdown: %w", err))
 	}
 
+	// Close WebSockets before waiting for background workers so clients reliably receive
+	// close frame 1001 within the shutdown budget even if a background loop takes time to drain.
+	if err := wsHub.CloseAll(shutdownCtx, websocket.StatusGoingAway, "server shutting down"); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("websocket hub shutdown: %w", err))
+	}
+
 	bgDone := make(chan struct{})
 	go func() {
 		bgWG.Wait()
@@ -227,10 +233,6 @@ func run() error {
 	case <-bgDone:
 	case <-shutdownCtx.Done():
 		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("background workers shutdown: %w", shutdownCtx.Err()))
-	}
-
-	if err := wsHub.CloseAll(shutdownCtx, websocket.StatusGoingAway, "server shutting down"); err != nil {
-		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("websocket hub shutdown: %w", err))
 	}
 
 	if shutdownErr != nil {
