@@ -1,4 +1,4 @@
-.PHONY: up down run test test-integration lint tidy migrate bench-t1 bench-t2 bench-t3 bench-t4 bench-t5 bench-t6 bench-t7
+.PHONY: up down run test test-race test-integration lint tidy migrate bench-t1 bench-t2 bench-t3 bench-t4 bench-t5 bench-t6 bench-t7
 
 COMPOSE := docker compose -f deploy/docker-compose.yml
 BASE_URL ?= http://127.0.0.1:8080
@@ -16,6 +16,9 @@ run:
 
 test:
 	go test -v ./...
+
+test-race:
+	go test -race -v ./...
 
 test-integration:
 ifeq ($(OS),Windows_NT)

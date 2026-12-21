@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Unit tests (race)
+        run: go test -race -count=1 ./...
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: routesync
+          POSTGRES_PASSWORD: routesync
+          POSTGRES_DB: routesync_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U routesync -d routesync_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run migrations
+        env:
+          POSTGRES_DSN: postgres://routesync:routesync@127.0.0.1:5432/routesync_test?sslmode=disable
+        run: go run ./cmd/migrate up
+      - name: Integration tests (race)
+        env:
+          ROUTESYNC_TEST_POSTGRES_DSN: postgres://routesync:routesync@127.0.0.1:5432/routesync_test?sslmode=disable
+          ROUTESYNC_TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: go test -race -p 1 -count=1 ./...
