@@ -228,7 +228,7 @@ func (s *Service) replayAfterDuplicate(ctx context.Context, riderID uuid.UUID, i
 		return CreateTripOutcome{}, err
 	}
 	if !found {
-		return CreateTripOutcome{}, ErrDuplicateIdempotency
+		return CreateTripOutcome{}, ErrIdempotencyKeyReused
 	}
 	if rec.RequestHash != reqHash {
 		return CreateTripOutcome{}, ErrIdempotencyKeyReused

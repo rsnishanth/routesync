@@ -198,7 +198,9 @@ func (s *PostgresStore) LookupIdempotency(ctx context.Context, riderID uuid.UUID
 	const query = `
 		SELECT request_hash, trip_id, response_status, response_body
 		FROM idempotency_keys
-		WHERE rider_id = $1 AND idempotency_key = $2
+		WHERE rider_id = $1
+		  AND idempotency_key = $2
+		  AND expires_at > NOW()
 	`
 	var rec IdempotencyRecord
 	err = conn.QueryRow(qctx, query, riderID, idempotencyKey).Scan(
